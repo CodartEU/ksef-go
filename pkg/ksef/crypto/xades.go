@@ -22,18 +22,16 @@ import (
 // XAdES-BES algorithm identifiers and XML namespace URIs used in KSeF
 // authentication requests.
 const (
-	AlgC14N       = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
-	AlgRSASHA256  = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
-	AlgSHA256     = "http://www.w3.org/2001/04/xmlenc#sha256"
-	AlgEnveloped  = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
-	NSXMLDSig     = "http://www.w3.org/2000/09/xmldsig#"
-	NSXAdES       = "http://uri.etsi.org/01903/v1.3.2#"
-	NSKSeFAuth    = "http://ksef.mf.gov.pl/auth/token/2.0"
-	XAdESPropsRef = "http://uri.etsi.org/01903#SignedProperties"
+	AlgC14N        = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
+	AlgRSASHA256   = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+	AlgECDSASHA256 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+	AlgSHA256      = "http://www.w3.org/2001/04/xmlenc#sha256"
+	AlgEnveloped   = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+	NSXMLDSig      = "http://www.w3.org/2000/09/xmldsig#"
+	NSXAdES        = "http://uri.etsi.org/01903/v1.3.2#"
+	NSKSeFAuth     = "http://ksef.mf.gov.pl/auth/token/2.0"
+	XAdESPropsRef  = "http://uri.etsi.org/01903#SignedProperties"
 )
-
-// minRSABits is the smallest RSA key that KSeF accepts.
-const minRSABits = 2048
 
 // Attribute types of a certificate subject that pkix.Name has no field for.
 var (
