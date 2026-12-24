@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -187,6 +188,80 @@ func TestSignXML_OriginalContentPreserved(t *testing.T) {
 	}
 }
 
+// signedDocTemplate is the complete signed document for
+// sampleDoc("CHALLENGE", "5265877635") with the values that differ between runs
+// replaced by placeholders. KSeF accepts this structure; only SIGNATURE_METHOD
+// may depend on the key type.
+const signedDocTemplate = `<?xml version="1.0" encoding="utf-8"?>` +
+	`<AuthTokenRequest xmlns="http://ksef.mf.gov.pl/auth/token/2.0"` +
+	` xmlns:xsd="http://www.w3.org/2001/XMLSchema"` +
+	` xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
+	`<Challenge>CHALLENGE</Challenge>` +
+	`<ContextIdentifier><Nip>5265877635</Nip></ContextIdentifier>` +
+	`<SubjectIdentifierType>certificateSubject</SubjectIdentifierType>` +
+	`<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Id="Signature-ID">` +
+	`<ds:SignedInfo xmlns="http://ksef.mf.gov.pl/auth/token/2.0"` +
+	` xmlns:ds="http://www.w3.org/2000/09/xmldsig#"` +
+	` xmlns:xsd="http://www.w3.org/2001/XMLSchema"` +
+	` xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
+	`<ds:CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315">` +
+	`</ds:CanonicalizationMethod>` +
+	`<ds:SignatureMethod Algorithm="SIGNATURE_METHOD"></ds:SignatureMethod>` +
+	`<ds:Reference Id="Reference-0" URI="">` +
+	`<ds:Transforms>` +
+	`<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>` +
+	`<ds:Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></ds:Transform>` +
+	`</ds:Transforms>` +
+	`<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>` +
+	`<ds:DigestValue>BASE64</ds:DigestValue>` +
+	`</ds:Reference>` +
+	`<ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#SignedProperties-ID">` +
+	`<ds:Transforms>` +
+	`<ds:Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></ds:Transform>` +
+	`</ds:Transforms>` +
+	`<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>` +
+	`<ds:DigestValue>BASE64</ds:DigestValue>` +
+	`</ds:Reference>` +
+	`</ds:SignedInfo>` +
+	`<ds:SignatureValue Id="SignatureValue-ID">BASE64</ds:SignatureValue>` +
+	`<ds:KeyInfo Id="KeyInfo-ID"><ds:X509Data>` +
+	`<ds:X509Certificate>BASE64</ds:X509Certificate>` +
+	`</ds:X509Data></ds:KeyInfo>` +
+	`<ds:Object Id="Object-ID">` +
+	`<xades:QualifyingProperties xmlns:xades="http://uri.etsi.org/01903/v1.3.2#" Target="#Signature-ID">` +
+	`<xades:SignedProperties xmlns="http://ksef.mf.gov.pl/auth/token/2.0"` +
+	` xmlns:ds="http://www.w3.org/2000/09/xmldsig#"` +
+	` xmlns:xades="http://uri.etsi.org/01903/v1.3.2#"` +
+	` xmlns:xsd="http://www.w3.org/2001/XMLSchema"` +
+	` xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" Id="SignedProperties-ID">` +
+	`<xades:SignedSignatureProperties>` +
+	`<xades:SigningTime>TIME</xades:SigningTime>` +
+	`<xades:SigningCertificateV2><xades:Cert><xades:CertDigest>` +
+	`<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>` +
+	`<ds:DigestValue>BASE64</ds:DigestValue>` +
+	`</xades:CertDigest></xades:Cert></xades:SigningCertificateV2>` +
+	`</xades:SignedSignatureProperties>` +
+	`</xades:SignedProperties>` +
+	`</xades:QualifyingProperties>` +
+	`</ds:Object>` +
+	`</ds:Signature>` +
+	`</AuthTokenRequest>`
+
+func TestSignXML_DocumentStructure(t *testing.T) {
+	f := newTestFixture(t)
+
+	signed, err := SignXML(sampleDoc("CHALLENGE", "5265877635"), f.cert, f.privateKey)
+	if err != nil {
+		t.Fatalf("SignXML: %v", err)
+	}
+
+	want := strings.Replace(signedDocTemplate, "SIGNATURE_METHOD",
+		"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", 1)
+	if got := maskVariableParts(signed); got != want {
+		t.Errorf("document structure changed\n got: %s\nwant: %s", got, want)
+	}
+}
+
 func TestSignXML_SignatureVerifies(t *testing.T) {
 	f := newTestFixture(t)
 	doc := sampleDoc("20250625-CR-VERIFY-TEST", "5265877635")
@@ -195,33 +270,7 @@ func TestSignXML_SignatureVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignXML: %v", err)
 	}
-
-	// Extract the ds:SignedInfo canonical string and the ds:SignatureValue from
-	// the signed document, then verify the RSA-SHA256 signature manually.
-	signedInfoCanon := extractElement(t, signed, "<ds:SignedInfo", "</ds:SignedInfo>")
-	sigValueRaw := extractElement(t, signed, "<ds:SignatureValue", "</ds:SignatureValue>")
-
-	// Strip the opening tag (which contains the Id attribute) and closing tag.
-	openEnd := strings.Index(sigValueRaw, ">") + 1
-	closeStart := strings.LastIndex(sigValueRaw, "<")
-	sigValueB64 := strings.TrimSpace(sigValueRaw[openEnd:closeStart])
-
-	sigBytes, err := base64.StdEncoding.DecodeString(sigValueB64)
-	if err != nil {
-		t.Fatalf("base64 decode SignatureValue: %v", err)
-	}
-
-	h := sha256.New()
-	h.Write([]byte(signedInfoCanon))
-	digest := h.Sum(nil)
-
-	pub, ok := f.cert.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		t.Fatal("cert public key is not RSA")
-	}
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest, sigBytes); err != nil {
-		t.Errorf("signature verification failed: %v", err)
-	}
+	verifySignedDoc(t, signed, doc)
 }
 
 func TestSignXML_ErrorOnMissingClosingTag(t *testing.T) {
@@ -249,4 +298,88 @@ func extractElement(t *testing.T, haystack []byte, openTag, closeTag string) str
 		t.Fatalf("extractElement: closeTag %q not found after openTag", closeTag)
 	}
 	return s[start : start+end+len(closeTag)]
+}
+
+// maskVariableParts replaces everything that differs between two signatures
+// made with the same key type by the placeholders used in signedDocTemplate.
+func maskVariableParts(signed []byte) string {
+	s := regexp.MustCompile(`(Signature|Value|Info|Object|Properties)-[0-9A-F]{8}"`).
+		ReplaceAllString(string(signed), `$1-ID"`)
+	s = regexp.MustCompile(`>[0-9A-Za-z+/]{40,}=*<`).ReplaceAllString(s, `>BASE64<`)
+	return regexp.MustCompile(`>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ<`).ReplaceAllString(s, `>TIME<`)
+}
+
+// verifySignedDoc does what the recipient of a signed document does: it
+// recomputes the digests of both references and of the certificate, and verifies
+// the signature with the public key of the embedded certificate.
+//
+// SignXML embeds ds:SignedInfo and xades:SignedProperties in canonical form, so
+// their bytes can be hashed as they are.
+func verifySignedDoc(t *testing.T, signed, original []byte) {
+	t.Helper()
+
+	signature := extractElement(t, signed, "<ds:Signature ", "</ds:Signature>")
+	unsigned := strings.Replace(string(signed), signature, "", 1)
+	unsigned = strings.TrimPrefix(unsigned, `<?xml version="1.0" encoding="utf-8"?>`)
+	if unsigned != string(original) {
+		t.Errorf("document without signature = %s, want %s", unsigned, original)
+	}
+
+	signedInfo := extractElement(t, signed, "<ds:SignedInfo", "</ds:SignedInfo>")
+	signedProps := extractElement(t, signed, "<xades:SignedProperties", "</xades:SignedProperties>")
+	docRef := extractElement(t, []byte(signedInfo), "<ds:Reference Id=", "</ds:Reference>")
+	propsRef := extractElement(t, []byte(signedInfo), "<ds:Reference Type=", "</ds:Reference>")
+	certDER := decodeElement(t, signed, "ds:X509Certificate")
+
+	id := regexp.MustCompile(` URI="#(SignedProperties-[^"]+)"`).FindStringSubmatch(propsRef)
+	if id == nil || !strings.Contains(signedProps, ` Id="`+id[1]+`">`) {
+		t.Errorf("reference %s does not point to %s", propsRef, signedProps)
+	}
+
+	for _, digest := range []struct {
+		name    string
+		element string
+		data    []byte
+	}{
+		{"document", docRef, []byte(unsigned)},
+		{"SignedProperties", propsRef, []byte(signedProps)},
+		{"certificate", signedProps, certDER},
+	} {
+		want := sha256.Sum256(digest.data)
+		if got := decodeElement(t, []byte(digest.element), "ds:DigestValue"); !bytes.Equal(got, want[:]) {
+			t.Errorf("%s digest = %x, want %x", digest.name, got, want)
+		}
+	}
+
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		t.Fatalf("parse embedded certificate: %v", err)
+	}
+	digest := sha256.Sum256([]byte(signedInfo))
+	sigValue := decodeElement(t, signed, "ds:SignatureValue")
+
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if !strings.Contains(signedInfo, `<ds:SignatureMethod Algorithm="`+AlgRSASHA256+`">`) {
+			t.Error("SignatureMethod is not rsa-sha256")
+		}
+		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigValue); err != nil {
+			t.Errorf("RSA signature verification failed: %v", err)
+		}
+	default:
+		t.Fatalf("unexpected public key type %T", pub)
+	}
+}
+
+// decodeElement returns the base64-decoded content of the first element with the
+// given qualified name.
+func decodeElement(t *testing.T, haystack []byte, name string) []byte {
+	t.Helper()
+	element := extractElement(t, haystack, "<"+name, "</"+name+">")
+	content := strings.TrimSuffix(element[strings.Index(element, ">")+1:], "</"+name+">")
+	decoded, err := base64.StdEncoding.DecodeString(content)
+	if err != nil {
+		t.Fatalf("base64 decode %s: %v", name, err)
+	}
+	return decoded
 }
