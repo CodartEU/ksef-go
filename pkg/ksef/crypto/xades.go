@@ -14,6 +14,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"time"
@@ -129,9 +130,27 @@ func selfSignedCertificate(nip string, key crypto.Signer) ([]byte, error) {
 //
 //	xmlns="http://ksef.mf.gov.pl/auth/token/2.0" xmlns:xsd="..." xmlns:xsi="..."
 //
+// key is the private key of cert: RSA with at least 2048 bits, or EC on the
+// curve P-256 or P-384. It is an *rsa.PrivateKey, an *ecdsa.PrivateKey or any
+// other signer, such as a key in an HSM. The signature is made with SHA-256 and
+// PKCS#1 v1.5 or ECDSA respectively. Other keys are refused with
+// [ErrUnsupportedKey], a key that belongs to another certificate with
+// [ErrKeyMismatch].
+//
 // The returned bytes are a UTF-8 XML document with an XML declaration and
 // an embedded ds:Signature element inside AuthTokenRequest.
-func SignXML(doc []byte, cert *x509.Certificate, key *rsa.PrivateKey) ([]byte, error) {
+func SignXML(doc []byte, cert *x509.Certificate, key crypto.Signer) ([]byte, error) {
+	if cert == nil || key == nil {
+		return nil, errors.New("xades: certificate and private key are required")
+	}
+	method, err := signatureMethod(cert)
+	if err != nil {
+		return nil, fmt.Errorf("xades: %w", err)
+	}
+	if err = checkKeyBelongsTo(cert, key); err != nil {
+		return nil, fmt.Errorf("xades: %w", err)
+	}
+
 	id := newSignatureID()
 
 	signedPropsID := "SignedProperties-" + id
@@ -155,15 +174,14 @@ func SignXML(doc []byte, cert *x509.Certificate, key *rsa.PrivateKey) ([]byte, e
 	signedPropsDigest := sha256Sum([]byte(signedPropsCanon))
 
 	// Step 3: Build canonical ds:SignedInfo (with ancestor namespace bindings)
-	// and compute the RSA-SHA256 signature over it.
+	// and sign it.
 	signedInfoCanon := buildSignedInfoCanon(
+		method,
 		base64.StdEncoding.EncodeToString(docDigest),
 		signedPropsID,
 		base64.StdEncoding.EncodeToString(signedPropsDigest),
 	)
-	h := sha256.New()
-	h.Write([]byte(signedInfoCanon))
-	sigBytes, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h.Sum(nil))
+	sigBytes, err := signSHA256([]byte(signedInfoCanon), cert, key)
 	if err != nil {
 		return nil, fmt.Errorf("xades: sign: %w", err)
 	}
@@ -235,17 +253,19 @@ func buildSignedPropsCanon(id, signingTime, certDigestB64 string) string {
 //
 // Namespace sort order: xmlns="" xmlns:ds xmlns:xsd xmlns:xsi
 //
+// method is the URI of the signature algorithm.
+//
 // Reference[0] covers the whole document (URI="") with the enveloped-signature
 // transform (removes ds:Signature) followed by C14N.
 // Reference[1] covers xades:SignedProperties by ID.
-func buildSignedInfoCanon(docDigestB64, signedPropsID, signedPropsDigestB64 string) string {
+func buildSignedInfoCanon(method, docDigestB64, signedPropsID, signedPropsDigestB64 string) string {
 	return `<ds:SignedInfo` +
 		` xmlns="` + NSKSeFAuth + `"` +
 		` xmlns:ds="` + NSXMLDSig + `"` +
 		` xmlns:xsd="http://www.w3.org/2001/XMLSchema"` +
 		` xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
 		`<ds:CanonicalizationMethod Algorithm="` + AlgC14N + `"></ds:CanonicalizationMethod>` +
-		`<ds:SignatureMethod Algorithm="` + AlgRSASHA256 + `"></ds:SignatureMethod>` +
+		`<ds:SignatureMethod Algorithm="` + method + `"></ds:SignatureMethod>` +
 		// Reference 0: whole document minus Signature (enveloped transform + C14N).
 		`<ds:Reference Id="Reference-0" URI="">` +
 		`<ds:Transforms>` +
@@ -288,6 +308,40 @@ func buildSignatureElement(
 		`</xades:QualifyingProperties>` +
 		`</ds:Object>` +
 		`</ds:Signature>`
+}
+
+// signSHA256 signs the SHA-256 digest of data and returns the signature in the
+// encoding that XML Signature prescribes for the key type.
+func signSHA256(data []byte, cert *x509.Certificate, key crypto.Signer) ([]byte, error) {
+	// With a plain hash as options, RSA keys sign with PKCS#1 v1.5.
+	sig, err := key.Sign(rand.Reader, sha256Sum(data), crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("private key: %w", err)
+	}
+	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+		return ecdsaSignatureValue(sig, pub.Curve)
+	}
+	return sig, nil
+}
+
+// ecdsaSignatureValue converts an ECDSA signature from ASN.1 DER, which every
+// crypto.Signer returns, to the format of XML Signature: R || S, each padded
+// with leading zeros to the byte length of the curve order.
+func ecdsaSignatureValue(der []byte, curve elliptic.Curve) ([]byte, error) {
+	var sig struct{ R, S *big.Int }
+	if rest, err := asn1.Unmarshal(der, &sig); err != nil || len(rest) > 0 {
+		return nil, errors.New("ECDSA signature is not valid ASN.1 DER")
+	}
+	order := curve.Params().N
+	for _, v := range []*big.Int{sig.R, sig.S} {
+		if v.Sign() <= 0 || v.Cmp(order) >= 0 {
+			return nil, errors.New("ECDSA signature value is out of range")
+		}
+	}
+
+	size := (order.BitLen() + 7) / 8 //nolint:mnd // bits to bytes
+	value := sig.R.FillBytes(make([]byte, size))
+	return append(value, sig.S.FillBytes(make([]byte, size))...), nil
 }
 
 // sha256Sum returns the SHA-256 digest of data as a byte slice.

@@ -3,12 +3,16 @@ package crypto
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
+	"math/big"
 	"regexp"
 	"strings"
 	"testing"
@@ -303,29 +307,166 @@ const signedDocTemplate = `<?xml version="1.0" encoding="utf-8"?>` +
 	`</AuthTokenRequest>`
 
 func TestSignXML_DocumentStructure(t *testing.T) {
-	f := newTestFixture(t)
-
-	signed, err := SignXML(sampleDoc("CHALLENGE", "5265877635"), f.cert, f.privateKey)
-	if err != nil {
-		t.Fatalf("SignXML: %v", err)
+	cases := []struct {
+		name      string
+		key       crypto.Signer
+		algorithm string
+	}{
+		{"RSA", newRSAKey(t, 2048), "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"},
+		{"EC", newECKey(t, elliptic.P256()), "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"},
 	}
-
-	want := strings.Replace(signedDocTemplate, "SIGNATURE_METHOD",
-		"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", 1)
-	if got := maskVariableParts(signed); got != want {
-		t.Errorf("document structure changed\n got: %s\nwant: %s", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			signed, err := SignXML(sampleDoc("CHALLENGE", testNIP), parsedCertFor(t, tc.key), tc.key)
+			if err != nil {
+				t.Fatalf("SignXML: %v", err)
+			}
+			want := strings.Replace(signedDocTemplate, "SIGNATURE_METHOD", tc.algorithm, 1)
+			if got := maskVariableParts(signed); got != want {
+				t.Errorf("document structure changed\n got: %s\nwant: %s", got, want)
+			}
+		})
 	}
 }
 
-func TestSignXML_SignatureVerifies(t *testing.T) {
-	f := newTestFixture(t)
-	doc := sampleDoc("20250625-CR-VERIFY-TEST", "5265877635")
+// opaqueSigner hides the concrete type of a key, as a key in an HSM would.
+type opaqueSigner struct{ crypto.Signer }
 
-	signed, err := SignXML(doc, f.cert, f.privateKey)
-	if err != nil {
-		t.Fatalf("SignXML: %v", err)
+func TestSignXML_SignatureVerifies(t *testing.T) {
+	rsaKey := newRSAKey(t, 2048)
+	p256Key := newECKey(t, elliptic.P256())
+
+	cases := []struct {
+		name string
+		key  crypto.Signer
+	}{
+		{"RSA 2048", rsaKey},
+		{"RSA 3072", newRSAKey(t, 3072)},
+		{"RSA opaque signer", opaqueSigner{rsaKey}},
+		{"P-256", p256Key},
+		{"P-256 opaque signer", opaqueSigner{p256Key}},
+		{"P-384", newECKey(t, elliptic.P384())},
 	}
-	verifySignedDoc(t, signed, doc)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := sampleDoc("20250625-CR-VERIFY-TEST", testNIP)
+			signed, err := SignXML(doc, parsedCertFor(t, tc.key), tc.key)
+			if err != nil {
+				t.Fatalf("SignXML: %v", err)
+			}
+			verifySignedDoc(t, signed, doc)
+		})
+	}
+}
+
+// TestSignXML_ECDSASignatureLength signs often enough to see values of R and S
+// with leading zero bytes: about 1 in 128 signatures has one.
+func TestSignXML_ECDSASignatureLength(t *testing.T) {
+	key := newECKey(t, elliptic.P256())
+	cert := parsedCertFor(t, key)
+	doc := sampleDoc("20250625-CR-LENGTH-TEST", testNIP)
+
+	for i := range 1000 {
+		signed, err := SignXML(doc, cert, key)
+		if err != nil {
+			t.Fatalf("signature %d: SignXML: %v", i, err)
+		}
+		if got := len(decodeElement(t, signed, "ds:SignatureValue")); got != 64 {
+			t.Fatalf("signature %d: SignatureValue has %d bytes, want 64", i, got)
+		}
+		verifySignedDoc(t, signed, doc)
+		if t.Failed() {
+			t.Fatalf("signature %d does not verify", i)
+		}
+	}
+}
+
+func TestECDSASignatureValue(t *testing.T) {
+	order := elliptic.P256().Params().N
+	largest := new(big.Int).Sub(order, big.NewInt(1))
+	der := func(r, s *big.Int) []byte {
+		out, err := asn1.Marshal(struct{ R, S *big.Int }{r, s})
+		if err != nil {
+			t.Fatalf("marshal signature: %v", err)
+		}
+		return out
+	}
+	padded := func(size int, r, s *big.Int) []byte {
+		out := make([]byte, 2*size)
+		r.FillBytes(out[:size])
+		s.FillBytes(out[size:])
+		return out
+	}
+	one, two := big.NewInt(1), big.NewInt(2)
+
+	cases := []struct {
+		name  string
+		curve elliptic.Curve
+		der   []byte
+		want  []byte // nil if an error is expected
+	}{
+		{"short R", elliptic.P256(), der(one, largest), padded(32, one, largest)},
+		{"short S", elliptic.P256(), der(largest, two), padded(32, largest, two)},
+		{"short R and S", elliptic.P256(), der(one, two), padded(32, one, two)},
+		{"P-384", elliptic.P384(), der(one, two), padded(48, one, two)},
+		{"R is zero", elliptic.P256(), der(new(big.Int), one), nil},
+		{"S is negative", elliptic.P256(), der(one, big.NewInt(-1)), nil},
+		{"R is too large", elliptic.P256(), der(order, one), nil},
+		{"S has too many bytes", elliptic.P256(), der(one, new(big.Int).Lsh(one, 300)), nil},
+		{"raw instead of DER", elliptic.P256(), padded(32, largest, largest), nil},
+		{"trailing data", elliptic.P256(), append(der(one, two), 0), nil},
+		{"empty", elliptic.P256(), nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ecdsaSignatureValue(tc.der, tc.curve)
+			if tc.want == nil {
+				if err == nil {
+					t.Fatalf("expected error, got %x", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ecdsaSignatureValue: %v", err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("got %x, want %x", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSignXML_RejectsUnusableKeys(t *testing.T) {
+	rsaKey := newRSAKey(t, 2048)
+	ecKey := newECKey(t, elliptic.P256())
+	rsa1024 := newRSAKey(t, 1024)
+	p224 := newECKey(t, elliptic.P224())
+
+	cases := []struct {
+		name string
+		cert *x509.Certificate
+		key  crypto.Signer
+		want error // sentinel, if there is one
+	}{
+		{"other RSA key", parsedCertFor(t, rsaKey), newRSAKey(t, 2048), ErrKeyMismatch},
+		{"other EC key", parsedCertFor(t, ecKey), newECKey(t, elliptic.P256()), ErrKeyMismatch},
+		{"key of another type", parsedCertFor(t, rsaKey), ecKey, ErrKeyMismatch},
+		{"RSA 1024", parsedCertFor(t, rsa1024), rsa1024, ErrUnsupportedKey},
+		{"P-224", parsedCertFor(t, p224), p224, ErrUnsupportedKey},
+		{"no certificate", nil, rsaKey, nil},
+		{"no key", parsedCertFor(t, rsaKey), nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			signed, err := SignXML(sampleDoc("CHALLENGE", testNIP), tc.cert, tc.key)
+			if err == nil {
+				t.Fatalf("expected error, got document %s", signed)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("error = %q, want it to wrap %q", err, tc.want)
+			}
+		})
+	}
 }
 
 func TestSignXML_ErrorOnMissingClosingTag(t *testing.T) {
@@ -353,6 +494,16 @@ func extractElement(t *testing.T, haystack []byte, openTag, closeTag string) str
 		t.Fatalf("extractElement: closeTag %q not found after openTag", closeTag)
 	}
 	return s[start : start+end+len(closeTag)]
+}
+
+// parsedCertFor returns a self-signed certificate for key.
+func parsedCertFor(t *testing.T, key crypto.Signer) *x509.Certificate {
+	t.Helper()
+	cert, err := parseCertificatePEM(certFor(t, key))
+	if err != nil {
+		t.Fatalf("parse certificate: %v", err)
+	}
+	return cert
 }
 
 // maskVariableParts replaces everything that differs between two signatures
@@ -420,6 +571,18 @@ func verifySignedDoc(t *testing.T, signed, original []byte) {
 		}
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigValue); err != nil {
 			t.Errorf("RSA signature verification failed: %v", err)
+		}
+	case *ecdsa.PublicKey:
+		if !strings.Contains(signedInfo, `<ds:SignatureMethod Algorithm="`+AlgECDSASHA256+`">`) {
+			t.Error("SignatureMethod is not ecdsa-sha256")
+		}
+		size := (pub.Params().BitSize + 7) / 8
+		if len(sigValue) != 2*size {
+			t.Fatalf("SignatureValue has %d bytes, want %d", len(sigValue), 2*size)
+		}
+		r, s := new(big.Int).SetBytes(sigValue[:size]), new(big.Int).SetBytes(sigValue[size:])
+		if !ecdsa.Verify(pub, digest[:], r, s) {
+			t.Error("ECDSA signature verification failed")
 		}
 	default:
 		t.Fatalf("unexpected public key type %T", pub)
