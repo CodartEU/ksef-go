@@ -4,11 +4,14 @@ package crypto
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -29,22 +32,69 @@ const (
 	XAdESPropsRef = "http://uri.etsi.org/01903#SignedProperties"
 )
 
-// GenerateTestCertificate creates a self-signed RSA-2048 certificate suitable
-// for the KSeF test environment (where certificate chain verification can be
-// disabled via the verifyCertificateChain query parameter).
+// minRSABits is the smallest RSA key that KSeF accepts.
+const minRSABits = 2048
+
+// Attribute types of a certificate subject that pkix.Name has no field for.
+var (
+	oidSurname   = asn1.ObjectIdentifier{2, 5, 4, 4}
+	oidGivenName = asn1.ObjectIdentifier{2, 5, 4, 42}
+)
+
+// GenerateTestCertificate creates a self-signed certificate with an RSA-2048 key
+// for the KSeF test environment, the only one that accepts self-signed
+// certificates.
 //
-// The Subject CommonName and SerialNumber are set from nip so KSeF can match
-// the certificate subject against the authenticating entity.
-// Returns PEM-encoded certificate and private key.
+// The subject has the attributes that KSeF requires for a natural person. Its
+// serialNumber is "TINPL-<nip>", from which KSeF takes the NIP.
+// Returns the PEM-encoded certificate and private key (PKCS#1).
 func GenerateTestCertificate(nip string) (certPEM, keyPEM []byte, err error) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privateKey, err := rsa.GenerateKey(rand.Reader, minRSABits)
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate RSA key: %w", err)
 	}
 
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	certPEM, err = selfSignedCertificate(nip, privateKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("generate serial: %w", err)
+		return nil, nil, err
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
+	})
+	return certPEM, keyPEM, nil
+}
+
+// GenerateTestCertificateEC is like [GenerateTestCertificate], but creates an
+// EC P-256 key, which is what KSeF recommends. The private key is returned in
+// SEC 1 format.
+func GenerateTestCertificateEC(nip string) (certPEM, keyPEM []byte, err error) {
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate EC key: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(privateKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal EC key: %w", err)
+	}
+
+	certPEM, err = selfSignedCertificate(nip, privateKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return certPEM, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), nil
+}
+
+// selfSignedCertificate returns a PEM-encoded certificate for key, issued to a
+// fictitious natural person with the given NIP.
+func selfSignedCertificate(nip string, key crypto.Signer) ([]byte, error) {
+	const (
+		serialBits = 128
+		validity   = 365 * 24 * time.Hour
+	)
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), serialBits))
+	if err != nil {
+		return nil, fmt.Errorf("generate serial: %w", err)
 	}
 
 	template := &x509.Certificate{
@@ -53,27 +103,23 @@ func GenerateTestCertificate(nip string) (certPEM, keyPEM []byte, err error) {
 			Country:      []string{"PL"},
 			Organization: []string{"KSeF Test"},
 			CommonName:   nip,
-			// SerialNumber in Polish qualified certificates conventionally
-			// holds "NIP:<nip>" so KSeF can extract the tax identifier.
-			SerialNumber: "NIP:" + nip,
+			SerialNumber: "TINPL-" + nip,
+			ExtraNames: []pkix.AttributeTypeAndValue{
+				{Type: oidGivenName, Value: "Jan"},
+				{Type: oidSurname, Value: "Testowy"},
+			},
 		},
 		NotBefore:             time.Now().Add(-24 * time.Hour),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		NotAfter:              time.Now().Add(validity),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 	}
 
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create certificate: %w", err)
+		return nil, fmt.Errorf("create certificate: %w", err)
 	}
-
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyPEM = pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-	})
-	return certPEM, keyPEM, nil
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), nil
 }
 
 // SignXML generates an enveloped XAdES-BES signature for a KSeF

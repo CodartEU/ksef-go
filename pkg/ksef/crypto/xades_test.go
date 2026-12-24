@@ -3,6 +3,7 @@ package crypto
 import (
 	"bytes"
 	"crypto"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -38,24 +39,78 @@ func TestGenerateTestCertificate_ReturnsPEMBlocks(t *testing.T) {
 	}
 }
 
-func TestGenerateTestCertificate_SubjectContainsNIP(t *testing.T) {
+// generators lists the functions that create test certificates.
+var generators = []struct {
+	name     string
+	generate func(nip string) (certPEM, keyPEM []byte, err error)
+}{
+	{"RSA", GenerateTestCertificate},
+	{"EC", GenerateTestCertificateEC},
+}
+
+// TestGenerateTestCertificate_Subject checks the attributes that KSeF requires in
+// the certificate of a natural person.
+func TestGenerateTestCertificate_Subject(t *testing.T) {
 	const nip = "5265877635"
-	certPEM, _, err := GenerateTestCertificate(nip)
+	for _, tc := range generators {
+		t.Run(tc.name, func(t *testing.T) {
+			certPEM, _, err := tc.generate(nip)
+			if err != nil {
+				t.Fatalf("generate certificate: %v", err)
+			}
+			block, _ := pem.Decode(certPEM)
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Fatalf("parse certificate: %v", err)
+			}
+
+			got := make(map[string][]any)
+			for _, attr := range cert.Subject.Names {
+				got[attr.Type.String()] = append(got[attr.Type.String()], attr.Value)
+			}
+			for _, want := range []struct{ name, oid, value string }{
+				{"givenName", "2.5.4.42", "Jan"},
+				{"surname", "2.5.4.4", "Testowy"},
+				{"serialNumber", "2.5.4.5", "TINPL-" + nip},
+				{"commonName", "2.5.4.3", nip},
+				{"countryName", "2.5.4.6", "PL"},
+			} {
+				if values := got[want.oid]; len(values) != 1 || values[0] != want.value {
+					t.Errorf("%s = %v, want [%s]", want.name, values, want.value)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerateTestCertificateEC_KeyPairConsistent(t *testing.T) {
+	certPEM, keyPEM, err := GenerateTestCertificateEC("1234567890")
 	if err != nil {
-		t.Fatalf("GenerateTestCertificate: %v", err)
+		t.Fatalf("GenerateTestCertificateEC: %v", err)
 	}
 
-	block, _ := pem.Decode(certPEM)
-	cert, err := x509.ParseCertificate(block.Bytes)
+	certBlock, _ := pem.Decode(certPEM)
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
 	if err != nil {
 		t.Fatalf("parse certificate: %v", err)
 	}
-
-	if cert.Subject.CommonName != nip {
-		t.Errorf("CommonName = %q, want %q", cert.Subject.CommonName, nip)
+	if err := cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature); err != nil {
+		t.Errorf("certificate is not self-signed: %v", err)
 	}
-	if cert.Subject.SerialNumber != "NIP:"+nip {
-		t.Errorf("SerialNumber = %q, want %q", cert.Subject.SerialNumber, "NIP:"+nip)
+
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil || keyBlock.Type != "EC PRIVATE KEY" {
+		t.Fatal("keyPEM: expected EC PRIVATE KEY block")
+	}
+	privateKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse private key: %v", err)
+	}
+	if privateKey.Curve != elliptic.P256() {
+		t.Errorf("curve = %s, want P-256", privateKey.Curve.Params().Name)
+	}
+	if !privateKey.PublicKey.Equal(cert.PublicKey) {
+		t.Error("certificate public key does not match private key")
 	}
 }
 
