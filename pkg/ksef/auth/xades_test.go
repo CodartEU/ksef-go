@@ -2,6 +2,9 @@ package auth
 
 import (
 	"context"
+	"encoding/pem"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -266,6 +269,76 @@ func TestXAdES_InvalidCertPEM(t *testing.T) {
 	}
 }
 
+// TestXAdES_ECCertificate checks that a P-256 key gets through the whole login
+// and signs with ECDSA. The signature itself is verified in package crypto.
+func TestXAdES_ECCertificate(t *testing.T) {
+	var submitted []byte
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /auth/challenge", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, makeChallengeJSON("test-challenge", 123))
+	})
+	mux.HandleFunc("POST /auth/xades-signature", func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		if submitted, err = io.ReadAll(r.Body); err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		writeJSON(w, http.StatusAccepted, makeInitRespJSON("ref", "op"))
+	})
+	mux.HandleFunc("GET /auth/{referenceNumber}", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, makeStatusJSON(200, "OK"))
+	})
+	mux.HandleFunc("POST /auth/token/redeem", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, makeRedeemRespJSON("acc", "ref"))
+	})
+
+	a, _, _ := newTestXAdESAuthenticator(t, mux)
+	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC("5265877635")
+	if err != nil {
+		t.Fatalf("GenerateTestCertificateEC: %v", err)
+	}
+	if _, err := a.Authenticate(context.Background(), "5265877635", certPEM, keyPEM); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if want := `<ds:SignatureMethod Algorithm="` + ksefcrypto.AlgECDSASHA256 + `">`; !strings.Contains(string(submitted), want) {
+		t.Errorf("submitted XML missing %q", want)
+	}
+}
+
+// TestXAdES_UnusableKey checks that the caller can tell what is wrong with a key,
+// and that no challenge is requested for it.
+func TestXAdES_UnusableKey(t *testing.T) {
+	certPEM, _, err := ksefcrypto.GenerateTestCertificate("5265877635")
+	if err != nil {
+		t.Fatalf("GenerateTestCertificate: %v", err)
+	}
+	_, otherKeyPEM, err := ksefcrypto.GenerateTestCertificate("5265877635")
+	if err != nil {
+		t.Fatalf("GenerateTestCertificate: %v", err)
+	}
+	encryptedKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: []byte("ciphertext")})
+
+	cases := []struct {
+		name   string
+		keyPEM []byte
+		want   error
+	}{
+		{"password-protected", encryptedKeyPEM, ksefcrypto.ErrEncryptedPrivateKey},
+		{"other key", otherKeyPEM, ksefcrypto.ErrKeyMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := newTestXAdESAuthenticator(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			}))
+			_, err := a.Authenticate(context.Background(), "5265877635", certPEM, tc.keyPEM)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("error = %v, want it to wrap %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestXAdES_ContextCancelled(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/challenge", func(w http.ResponseWriter, r *http.Request) {
@@ -329,40 +402,5 @@ func TestBuildAuthRequestDoc_XMLEscaping(t *testing.T) {
 	}
 	if !strings.Contains(s, "<Challenge>a&amp;b&lt;c&gt;d</Challenge>") {
 		t.Errorf("challenge escaping wrong, got: %s", s)
-	}
-}
-
-// ── parseCertAndKey ───────────────────────────────────────────────────────────
-
-func TestParseCertAndKey_ValidPKCS1(t *testing.T) {
-	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificate("5265877635")
-	if err != nil {
-		t.Fatalf("GenerateTestCertificate: %v", err)
-	}
-	cert, key, err := parseCertAndKey(certPEM, keyPEM)
-	if err != nil {
-		t.Fatalf("parseCertAndKey: %v", err)
-	}
-	if cert == nil {
-		t.Error("cert is nil")
-	}
-	if key == nil {
-		t.Error("key is nil")
-	}
-}
-
-func TestParseCertAndKey_InvalidCert(t *testing.T) {
-	_, keyPEM, _ := ksefcrypto.GenerateTestCertificate("5265877635")
-	_, _, err := parseCertAndKey([]byte("garbage"), keyPEM)
-	if err == nil {
-		t.Fatal("expected error for invalid cert, got nil")
-	}
-}
-
-func TestParseCertAndKey_InvalidKey(t *testing.T) {
-	certPEM, _, _ := ksefcrypto.GenerateTestCertificate("5265877635")
-	_, _, err := parseCertAndKey(certPEM, []byte("garbage"))
-	if err == nil {
-		t.Fatal("expected error for invalid key, got nil")
 	}
 }

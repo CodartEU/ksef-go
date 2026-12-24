@@ -3,10 +3,9 @@ package auth
 import (
 	"bytes"
 	"context"
-	"crypto/rsa"
+	"crypto"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"time"
 
@@ -47,10 +46,11 @@ func NewXAdESAuthenticator(hc *httpclient.Client) *XAdESAuthenticator {
 //
 // nip is the Polish tax identifier (NIP) of the entity being authenticated.
 // certPEM is the PEM-encoded X.509 certificate to use for signing.
-// keyPEM is the PEM-encoded RSA private key corresponding to certPEM
-// (PKCS#1 or PKCS#8 format).
+// keyPEM is the PEM-encoded private key of that certificate: RSA with at least
+// 2048 bits, or EC P-256 or P-384. See [ksefcrypto.LoadCertificateAndKeyFromPEM]
+// for the accepted formats and for the errors that an unusable key causes.
 func (a *XAdESAuthenticator) Authenticate(ctx context.Context, nip string, certPEM, keyPEM []byte) (*AuthResult, error) {
-	cert, privateKey, err := parseCertAndKey(certPEM, keyPEM)
+	cert, privateKey, err := ksefcrypto.LoadCertificateAndKeyFromPEM(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("auth/xades: parse credentials: %w", err)
 	}
@@ -171,7 +171,7 @@ func (a *XAdESAuthenticator) redeemTokens(ctx context.Context, authToken string)
 // declarations in C14N 1.0 alphabetical order) is required so that the
 // document digest matches what a verifier computes after applying the
 // enveloped-signature transform and C14N.
-func buildAndSign(challenge, nip string, cert *x509.Certificate, key *rsa.PrivateKey) ([]byte, error) {
+func buildAndSign(challenge, nip string, cert *x509.Certificate, key crypto.Signer) ([]byte, error) {
 	doc := buildAuthRequestDoc(challenge, nip)
 	return ksefcrypto.SignXML(doc, cert, key)
 }
@@ -211,36 +211,4 @@ func xmlEscapeText(w *bytes.Buffer, s string) {
 			w.WriteByte(s[i])
 		}
 	}
-}
-
-// parseCertAndKey decodes PEM-encoded certificate and private key bytes.
-// Both PKCS#1 and PKCS#8 key formats are accepted.
-func parseCertAndKey(certPEM, keyPEM []byte) (*x509.Certificate, *rsa.PrivateKey, error) {
-	certBlock, _ := pem.Decode(certPEM)
-	if certBlock == nil {
-		return nil, nil, fmt.Errorf("parse cert PEM: no PEM block found")
-	}
-	cert, err := x509.ParseCertificate(certBlock.Bytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse certificate: %w", err)
-	}
-
-	keyBlock, _ := pem.Decode(keyPEM)
-	if keyBlock == nil {
-		return nil, nil, fmt.Errorf("parse key PEM: no PEM block found")
-	}
-
-	// Try PKCS#1 first (RSA PRIVATE KEY), then PKCS#8 (PRIVATE KEY).
-	if key, err := x509.ParsePKCS1PrivateKey(keyBlock.Bytes); err == nil {
-		return cert, key, nil
-	}
-	key8, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse private key: %w", err)
-	}
-	rsaKey, ok := key8.(*rsa.PrivateKey)
-	if !ok {
-		return nil, nil, fmt.Errorf("parse private key: not an RSA key")
-	}
-	return cert, rsaKey, nil
 }
