@@ -98,7 +98,7 @@ func TestGenerateTestCertificateEC_KeyPairConsistent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse certificate: %v", err)
 	}
-	if err := cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature); err != nil {
+	if err = cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature); err != nil {
 		t.Errorf("certificate is not self-signed: %v", err)
 	}
 

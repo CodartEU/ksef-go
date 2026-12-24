@@ -114,7 +114,9 @@ func TestLoadCertificateAndKeyFromPEM_Formats(t *testing.T) {
 			if block, _ := pem.Decode(certPEM); !bytes.Equal(cert.Raw, block.Bytes) {
 				t.Error("returned a different certificate")
 			}
-			if want, ok := tc.key.(interface{ Equal(crypto.PrivateKey) bool }); !ok || !want.Equal(key) {
+			if want, ok := tc.key.(interface {
+				Equal(x crypto.PrivateKey) bool
+			}); !ok || !want.Equal(key) {
 				t.Error("returned a different key")
 			}
 		})
@@ -138,6 +140,7 @@ func TestLoadCertificateAndKeyFromPEM_CertificateChain(t *testing.T) {
 func TestLoadCertificateAndKeyFromPEM_Errors(t *testing.T) {
 	rsaKey := newRSAKey(t, 2048)
 	ecKey := newECKey(t, elliptic.P256())
+	otherECKey := newECKey(t, elliptic.P256())
 	rsa1024 := newRSAKey(t, 1024)
 	p224 := newECKey(t, elliptic.P224())
 	p521 := newECKey(t, elliptic.P521())
@@ -154,6 +157,7 @@ func TestLoadCertificateAndKeyFromPEM_Errors(t *testing.T) {
 		Bytes: []byte("ciphertext"),
 	})
 	encrypted := pemBlock("ENCRYPTED PRIVATE KEY", []byte("ciphertext"))
+	garbageCert := pemBlock("CERTIFICATE", []byte("garbage"))
 
 	cases := []struct {
 		name    string
@@ -165,15 +169,15 @@ func TestLoadCertificateAndKeyFromPEM_Errors(t *testing.T) {
 		{"PKCS#8 encrypted key", certFor(t, rsaKey), encrypted, ErrEncryptedPrivateKey, "password"},
 		{"legacy encrypted key", certFor(t, rsaKey), legacyEncrypted, ErrEncryptedPrivateKey, "password"},
 		{"other RSA key", certFor(t, rsaKey), pkcs1PEM(newRSAKey(t, 2048)), ErrKeyMismatch, "does not belong"},
-		{"other EC key", certFor(t, ecKey), sec1PEM(t, newECKey(t, elliptic.P256())), ErrKeyMismatch, "does not belong"},
+		{"other EC key", certFor(t, ecKey), sec1PEM(t, otherECKey), ErrKeyMismatch, "does not belong"},
 		{"key of another type", certFor(t, ecKey), pkcs1PEM(rsaKey), ErrKeyMismatch, "does not belong"},
 		{"RSA 1024", certFor(t, rsa1024), pkcs1PEM(rsa1024), ErrUnsupportedKey, "1024"},
 		{"P-224", certFor(t, p224), sec1PEM(t, p224), ErrUnsupportedKey, "P-224"},
 		{"P-521", certFor(t, p521), sec1PEM(t, p521), ErrUnsupportedKey, "P-521"},
-		{"Ed25519", certFor(t, ed25519Key), pkcs8PEM(t, ed25519Key), ErrUnsupportedKey, "RSA"},
+		{"EdDSA", certFor(t, ed25519Key), pkcs8PEM(t, ed25519Key), ErrUnsupportedKey, "RSA"},
 		{"empty certificate", nil, pkcs1PEM(rsaKey), nil, "no certificate"},
 		{"garbage certificate", []byte("garbage"), pkcs1PEM(rsaKey), nil, "no certificate"},
-		{"garbage in certificate block", pemBlock("CERTIFICATE", []byte("garbage")), pkcs1PEM(rsaKey), nil, "certificate"},
+		{"garbage in certificate block", garbageCert, pkcs1PEM(rsaKey), nil, "parse certificate"},
 		{"key instead of certificate", pkcs1PEM(rsaKey), pkcs1PEM(rsaKey), nil, "no certificate"},
 		{"empty key", certFor(t, rsaKey), nil, nil, "no private key"},
 		{"garbage key", certFor(t, rsaKey), []byte("garbage"), nil, "no private key"},
@@ -190,7 +194,7 @@ func TestLoadCertificateAndKeyFromPEM_Errors(t *testing.T) {
 				t.Error("returned a certificate or key together with an error")
 			}
 			for _, sentinel := range []error{ErrEncryptedPrivateKey, ErrKeyMismatch, ErrUnsupportedKey} {
-				if got, want := errors.Is(err, sentinel), sentinel == tc.want; got != want {
+				if got, want := errors.Is(err, sentinel), errors.Is(tc.want, sentinel); got != want {
 					t.Errorf("errors.Is(%q, %q) = %v, want %v", err, sentinel, got, want)
 				}
 			}

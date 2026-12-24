@@ -125,7 +125,8 @@ func signatureMethod(cert *x509.Certificate) (string, error) {
 		return AlgRSASHA256, nil
 	case *ecdsa.PublicKey:
 		if pub.Curve != elliptic.P256() && pub.Curve != elliptic.P384() {
-			return "", fmt.Errorf("%w: elliptic curve %s, need P-256 or P-384", ErrUnsupportedKey, pub.Curve.Params().Name)
+			curve := pub.Curve.Params().Name
+			return "", fmt.Errorf("%w: elliptic curve %s, need P-256 or P-384", ErrUnsupportedKey, curve)
 		}
 		return AlgECDSASHA256, nil
 	default:
@@ -135,7 +136,7 @@ func signatureMethod(cert *x509.Certificate) (string, error) {
 
 // checkKeyBelongsTo returns ErrKeyMismatch unless key is the private key of cert.
 func checkKeyBelongsTo(cert *x509.Certificate, key crypto.Signer) error {
-	pub, ok := cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	pub, ok := cert.PublicKey.(interface{ Equal(x crypto.PublicKey) bool })
 	if !ok || !pub.Equal(key.Public()) {
 		return ErrKeyMismatch
 	}

@@ -300,7 +300,8 @@ func TestXAdES_ECCertificate(t *testing.T) {
 	if _, err := a.Authenticate(context.Background(), "5265877635", certPEM, keyPEM); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
-	if want := `<ds:SignatureMethod Algorithm="` + ksefcrypto.AlgECDSASHA256 + `">`; !strings.Contains(string(submitted), want) {
+	want := `<ds:SignatureMethod Algorithm="` + ksefcrypto.AlgECDSASHA256 + `">`
+	if !strings.Contains(string(submitted), want) {
 		t.Errorf("submitted XML missing %q", want)
 	}
 }
