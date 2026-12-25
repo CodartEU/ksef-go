@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Resolves the schemas that ../fa3-schema.xsd imports from crd.gov.pl to the
+  copies in this directory, so that xmllint works offline. See
+  pkg/ksef/fa3/schema_test.go. The copies are unchanged.
+-->
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">
+  <rewriteSystem systemIdStartString="http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/" rewritePrefix="./"/>
+  <rewriteURI uriStartString="http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/" rewritePrefix="./"/>
+</catalog>

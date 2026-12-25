@@ -48,10 +48,15 @@ ksef-go/
 │   │   ├── download.go  # Invoice/UPO download
 │   │   └── types.go     # Invoice types
 │   ├── fa3/             # FA(3) XML schema
-│   │   ├── builder.go   # Invoice builder (Go structs → FA(3) XML)
-│   │   ├── types.go     # FA(3) struct definitions
-│   │   ├── marshal.go   # XML marshaling
-│   │   └── validate.go  # Schema validation
+│   │   ├── builder.go   # Invoice builder: the public API
+│   │   ├── assemble.go  # Checks the data and builds the Faktura
+│   │   ├── amounts.go   # Decimal patterns and the only place that rounds
+│   │   ├── rates.go     # VAT rates and their P_13/P_14 fields
+│   │   ├── checks.go    # Checks of texts, dates, codes and NIPs
+│   │   ├── codes.go     # Currency and country codes of the schema
+│   │   ├── errors.go    # ValidationError, FieldError
+│   │   ├── types.go     # FA(3) struct definitions, the whole schema
+│   │   └── marshal.go   # XML marshaling
 │   └── crypto/          # Encryption helpers
 │       ├── aes.go       # AES-256-CBC encryption
 │       ├── rsa.go       # RSA-OAEP key wrapping
@@ -65,6 +70,7 @@ ksef-go/
 ├── testdata/            # Test fixtures
 │   ├── ksef-openapi.json
 │   ├── fa3-schema.xsd
+│   ├── xsd/             # Schemas it imports, catalog.xml to find them offline
 │   ├── sample-invoice.xml
 │   └── ksef-test-public-key.pem
 ├── examples/            # Usage examples
@@ -93,6 +99,25 @@ ksef-go/
 - Prefer table-driven tests
 - Use `t.Helper()` in test helper functions
 - Test files go next to the code they test: `submit.go` → `submit_test.go`
+
+### FA(3) invoices
+
+- `testdata/fa3-schema.xsd` is the authority. `types.go` has the names, order and
+  optional elements of the schema; `TestTypes_MatchSchema` compares them
+- Never use floats for amounts. Compute with `big.Rat`; only `round` in `amounts.go`
+  rounds, half away from zero
+- `P_15` is the sum of the printed `P_13` and `P_14` fields. A correction computes both
+  states like invoices and subtracts them
+- Do not guess tax rules. If the schema does not answer a question, return an error or
+  let the caller decide, and say so in the godoc
+- Report every problem as a `FieldError` with the schema path; do not stop at the first
+- A new kind of invoice needs a case in `cases_test.go`: it is validated against the XSD
+  and, with `KSEF_INTEGRATION=true`, sent to the KSeF test environment
+- The tests need `xmllint` (package `libxml2-utils`, part of macOS). Without it they are
+  skipped locally, but fail in CI
+- `KSEF_INTEGRATION=true go test -run Integration ./pkg/ksef/fa3` needs no account: the
+  NIPs are made up and the certificates self-signed. It can only reach the test
+  environment
 
 ### KSeF API details
 

@@ -103,6 +103,8 @@ linters:
       tab-width: 4
     misspell:
       locale: US
+      ignore-rules:
+        - adres  # name of elements in the FA(3) schema
     nolintlint:
       allow-unused: false
       require-explanation: false
@@ -130,6 +132,11 @@ linters:
         linters:
           - wrapcheck
           - errcheck
+          - goconst  # test files intentionally repeat string literals for readability
+      - path: ^pkg/ksef/fa3/types\.go$
+        linters:
+          - revive
+        text: var-naming  # the fields have the names of the FA(3) schema, for example P_13_1
       - path: ^examples/
         linters:
           - errcheck

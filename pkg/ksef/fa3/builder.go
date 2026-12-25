@@ -1,121 +1,283 @@
 package fa3
 
-import (
-	"fmt"
-	"strconv"
-	"time"
-)
+import "time"
 
-// LineItem represents a single invoice line item in the builder API.
-// It maps to FaWiersz in the FA(3) schema.
-type LineItem struct {
-	// Description is the name or description of the goods/services supplied (P_7).
-	Description string
-
-	// Unit is the unit of measurement (P_8A), e.g. "szt", "kg", "godz", "usł".
-	Unit string
-
-	// Quantity is the number of units supplied (P_8B), as a decimal string.
-	Quantity string
-
-	// UnitNetPrice is the net price per unit excluding VAT (P_9A), decimal string.
-	UnitNetPrice string
-
-	// NetValue is the total net value of the line after discounts (P_11), decimal string.
-	NetValue string
-
-	// VATRate is the VAT rate code (P_12). Use the Stawka* constants.
-	VATRate string
-}
-
-// InvoiceBuilder provides a fluent interface for constructing a Faktura.
-// Use NewInvoiceBuilder to create an instance, then chain setter calls before
-// calling Build or BuildXML.
+// InvoiceBuilder builds invoices of the types VAT and KOR. Set the data with the
+// chained methods, then call [InvoiceBuilder.Build] or [InvoiceBuilder.BuildXML].
+// Nothing is checked before that; then all problems are reported at once, in a
+// [*ValidationError].
+//
+// The builder does not support advance payment and settlement invoices, gross
+// prices (art. 106e ust. 7 and 8), the flat rate for taxis, margin schemes, OSS
+// and corrections of seller or buyer data. It always states that the invoice is
+// not under the cash method (P_16), self-billing (P_17), mandatory split payment
+// (P_18A), a triangular transaction (P_23) or a supply of new means of transport
+// (P_22N). If one of these applies, change the result of Build before passing it
+// to [MarshalXML].
 type InvoiceBuilder struct {
-	sellerName    string
-	sellerNIP     string
-	sellerAddress Adres
-	buyerName     string
-	buyerNIP      string
-	buyerAddress  *Adres
-	number        string
-	issueDate     time.Time
-	saleDate      time.Time
+	invoiceType string
+
+	sellerName, sellerNIP, sellerEUPrefix string
+	sellerAddress                         Adres
+	buyer                                 Buyer
+
+	number              string
+	issueDate, saleDate time.Time
+
 	paymentMethod string
 	paymentDue    time.Time
 	bankAccount   string
-	currency      string
-	items         []LineItem
+
+	currency, exchangeRate string
+	vatPerLine             bool
+	exemption              Exemption
+	reverseCharge          *bool
+	correction             *CorrectedInvoice
+	lines                  []builderLine
+	expected               Totals
 }
 
-// NewInvoiceBuilder creates a new InvoiceBuilder with PLN as the default currency.
+type builderLine struct {
+	LineItem
+	before bool // state before a correction
+}
+
+// LineItem is an invoice line (FaWiersz). Amounts are decimal strings in the
+// format of the schema: a point before the decimal places, no thousands
+// separators, no leading zeros, plus sign or spaces. They are printed as given.
+type LineItem struct {
+	// Description is the name of the goods or services (P_7), required.
+	Description string
+	// Unit is the unit of measurement (P_8A), for example "szt." or "godz.".
+	Unit string
+	// Quantity is the number of units (P_8B), up to 6 decimal places.
+	Quantity string
+	// UnitNetPrice is the price of a unit without VAT (P_9A), up to 8 decimal places.
+	UnitNetPrice string
+	// Discount is the amount by which the whole line, not each unit, is reduced, if
+	// UnitNetPrice does not include it yet (P_10), up to 8 decimal places.
+	Discount string
+	// NetValue is the value of the line without VAT (P_11), up to 2 decimal places,
+	// required. If Quantity and UnitNetPrice are set, it must be their product less
+	// the Discount, rounded to 2 decimal places, half away from zero.
+	NetValue string
+	// VATRate is the rate (P_12), one of the Stawka constants, required.
+	VATRate string
+
+	// UnitGrossPrice (P_9B) and GrossValue (P_11A) are not supported yet: Build
+	// returns a [CodeUnsupported] if one of them is set.
+	UnitGrossPrice, GrossValue string
+}
+
+// Buyer is the buyer (Podmiot2). Name, address and exactly one kind of
+// identifier are required.
+type Buyer struct {
+	Name    string
+	Address Adres
+
+	// NIP is the Polish tax number, 10 digits.
+	NIP string
+	// EUPrefix and EUVATNumber are the EU VAT number of a buyer from another country,
+	// for example "DE" and "123456789".
+	EUPrefix, EUVATNumber string
+	// ID is any other tax number, IDCountry the country that issued it. The country
+	// may be empty.
+	IDCountry, ID string
+	// NoID states that the buyer has no tax number, or that it is not to appear on
+	// the invoice (BrakID).
+	NoID bool
+
+	// JST states that the invoice concerns a subunit of a local government unit. To
+	// give the subunit access to the invoice, add a [Podmiot3] with role 8 to the
+	// result of [InvoiceBuilder.Build].
+	JST bool
+	// GV states that the invoice concerns a member of a VAT group. To give the member
+	// access to the invoice, add a [Podmiot3] with role 10.
+	GV bool
+}
+
+// Exemption is the legal basis of exempt supplies. Exactly one field must be
+// set, with up to 256 characters.
+type Exemption struct {
+	// Act is a provision of the VAT Act or of an act issued under it (P_19A), for
+	// example "art. 43 ust. 1 pkt 37 ustawy o VAT".
+	Act string
+	// Directive is a provision of directive 2006/112/EC (P_19B).
+	Directive string
+	// Other is any other legal basis (P_19C).
+	Other string
+}
+
+// CorrectedInvoice describes the invoice that a correction refers to, and the
+// correction itself.
+type CorrectedInvoice struct {
+	// Number is the number of the original (P_2), required.
+	Number string
+	// IssueDate is the issue date of the original (P_1), required.
+	IssueDate time.Time
+	// KSeFNumber is the KSeF number of the original. Either KSeFNumber or OutsideKSeF
+	// is required.
+	KSeFNumber string
+	// OutsideKSeF states that the original was not issued in KSeF.
+	OutsideKSeF bool
+	// Reason is why the invoice is corrected (PrzyczynaKorekty), optional.
+	Reason string
+	// Type is when the correction takes effect in the VAT records (TypKorekty), one
+	// of the Korekta constants, optional. The builder does not choose one.
+	Type string
+}
+
+// Totals are the totals of an invoice in its currency, as decimal strings.
+type Totals struct {
+	// Net is the sum of all P_13 fields.
+	Net string
+	// VAT is the sum of all P_14 fields in the currency of the invoice.
+	VAT string
+	// Gross is P_15.
+	Gross string
+}
+
+// NewInvoiceBuilder returns a builder for an invoice of type VAT in PLN.
 func NewInvoiceBuilder() *InvoiceBuilder {
-	return &InvoiceBuilder{currency: "PLN"}
+	return &InvoiceBuilder{invoiceType: RodzajVAT, currency: currencyPLN}
 }
 
-// SetSeller sets the seller (Podmiot1) identity and address.
+const currencyPLN = "PLN"
+
+// SetInvoiceType sets the invoice type, one of the Rodzaj constants. Build
+// supports [RodzajVAT], which is the default, and [RodzajKOR], which
+// [InvoiceBuilder.CorrectInvoice] sets.
+func (b *InvoiceBuilder) SetInvoiceType(rodzaj string) *InvoiceBuilder {
+	b.invoiceType = rodzaj
+	return b
+}
+
+// SetSeller sets the seller (Podmiot1).
 func (b *InvoiceBuilder) SetSeller(name, nip string, address Adres) *InvoiceBuilder {
-	b.sellerName = name
-	b.sellerNIP = nip
-	b.sellerAddress = address
+	b.sellerName, b.sellerNIP, b.sellerAddress = name, nip, address
 	return b
 }
 
-// SetBuyer sets the buyer (Podmiot2) identity and address.
-func (b *InvoiceBuilder) SetBuyer(name, nip string, address Adres) *InvoiceBuilder {
-	b.buyerName = name
-	b.buyerNIP = nip
-	a := address
-	b.buyerAddress = &a
+// SetSellerEUPrefix sets the EU VAT prefix of the seller (PrefiksPodatnika),
+// "PL" as a rule. The schema has it for the supplies of art. 97 ust. 10 pkt 2
+// and 3. The builder does not decide whether an invoice needs it.
+func (b *InvoiceBuilder) SetSellerEUPrefix(prefix string) *InvoiceBuilder {
+	b.sellerEUPrefix = prefix
 	return b
 }
 
-// SetInvoiceNumber sets the unique invoice number (P_2).
+// SetBuyer sets the buyer (Podmiot2).
+func (b *InvoiceBuilder) SetBuyer(buyer Buyer) *InvoiceBuilder {
+	b.buyer = buyer
+	return b
+}
+
+// SetInvoiceNumber sets the invoice number (P_2).
 func (b *InvoiceBuilder) SetInvoiceNumber(number string) *InvoiceBuilder {
 	b.number = number
 	return b
 }
 
-// SetDates sets the invoice issue date (P_1) and the date of supply (P_6).
+// SetDates sets the issue date (P_1) and the date of supply (P_6). Only the
+// calendar dates count, in the location of each time. P_6 is left out if both
+// are the same day, as the schema requires, or if sale is the zero time.
 func (b *InvoiceBuilder) SetDates(issue, sale time.Time) *InvoiceBuilder {
-	b.issueDate = issue
-	b.saleDate = sale
+	b.issueDate, b.saleDate = issue, sale
 	return b
 }
 
-// SetPayment configures payment terms: method code, due date, and the seller's
-// bank account number. Use the Platnosc* constants for the method parameter.
-// Pass a zero time.Time to omit the due date.
+// SetPayment sets the payment method, one of the Platnosc constants, the due
+// date and the bank account of the seller. Zero values are left out.
 func (b *InvoiceBuilder) SetPayment(method string, dueDate time.Time, bankAccount string) *InvoiceBuilder {
-	b.paymentMethod = method
-	b.paymentDue = dueDate
-	b.bankAccount = bankAccount
+	b.paymentMethod, b.paymentDue, b.bankAccount = method, dueDate, bankAccount
 	return b
 }
 
-// SetCurrency sets the ISO 4217 currency code for the invoice (default: "PLN").
+// SetCurrency sets the ISO 4217 code of the currency. The default is PLN.
 func (b *InvoiceBuilder) SetCurrency(code string) *InvoiceBuilder {
 	b.currency = code
 	return b
 }
 
-// AddItem appends a line item to the invoice.
-func (b *InvoiceBuilder) AddItem(item LineItem) *InvoiceBuilder {
-	b.items = append(b.items, item)
+// SetExchangeRate sets how many PLN one unit of the invoice currency is worth,
+// with up to 6 decimal places. It is required if an invoice in a foreign
+// currency has Polish VAT, and used to convert the VAT of each summary field
+// (P_14_1W, P_14_2W and P_14_3W). It is printed on the lines with VAT only
+// (KursWaluty). A correction uses the same rate for the states before and after.
+func (b *InvoiceBuilder) SetExchangeRate(rate string) *InvoiceBuilder {
+	b.exchangeRate = rate
 	return b
 }
 
-// Build validates the accumulated data and returns a *Faktura ready for marshaling.
-// Returns an error if validation fails.
-func (b *InvoiceBuilder) Build() (*Faktura, error) {
-	f := b.assemble()
-	if err := Validate(f); err != nil {
-		return nil, fmt.Errorf("build: %w", err)
-	}
-	return f, nil
+// SetVATPerLine chooses how VAT is computed: by default from the sum of the net
+// values of each rate; if perLine is true, for each line and then added up
+// (art. 106e ust. 10). A correction has to use the method of the original.
+func (b *InvoiceBuilder) SetVATPerLine(perLine bool) *InvoiceBuilder {
+	b.vatPerLine = perLine
+	return b
 }
 
-// BuildXML validates, builds, and marshals the invoice to FA(3) XML bytes.
+// SetExemption sets the legal basis of the lines with the rate [StawkaZW]. It is
+// required if there is one, and refused otherwise.
+func (b *InvoiceBuilder) SetExemption(exemption Exemption) *InvoiceBuilder {
+	b.exemption = exemption
+	return b
+}
+
+// SetReverseCharge decides whether the invoice says that the buyer accounts for
+// the VAT (P_18). It is required if there are lines with the rate [StawkaNPI],
+// but none with [StawkaOO] or [StawkaNPII], which always mean reverse charge.
+func (b *InvoiceBuilder) SetReverseCharge(reverseCharge bool) *InvoiceBuilder {
+	b.reverseCharge = &reverseCharge
+	return b
+}
+
+// CorrectInvoice turns the invoice into a correction (KOR) of original. All
+// data describe the state after the correction, except the lines before it and
+// the totals: P_13_x, P_14_x and P_15 are the differences between both states.
+//
+// VAT is rounded once per rate, so the difference is only right to the last
+// grosz if all lines of the original with the affected rates are listed. Pass
+// lines that do not change to [InvoiceBuilder.CorrectItem], too, with the same
+// state before and after.
+func (b *InvoiceBuilder) CorrectInvoice(original CorrectedInvoice) *InvoiceBuilder {
+	b.invoiceType, b.correction = RodzajKOR, &original
+	return b
+}
+
+// AddItem adds a line. On a correction it is a line that the original did not
+// have.
+func (b *InvoiceBuilder) AddItem(item LineItem) *InvoiceBuilder {
+	b.lines = append(b.lines, builderLine{LineItem: item})
+	return b
+}
+
+// CorrectItem adds two lines to a correction: the state before it (StanPrzed)
+// and the state after it. For a line that is canceled, after has the quantity
+// and net value 0.
+//
+// The net value before the correction need not match quantity and price, because
+// that may be the mistake.
+func (b *InvoiceBuilder) CorrectItem(before, after LineItem) *InvoiceBuilder {
+	b.lines = append(b.lines, builderLine{before, true}, builderLine{after, false})
+	return b
+}
+
+// ExpectTotals makes Build fail with a [CodeMismatch] if the computed totals
+// differ from the given ones. Empty strings are not compared. The totals of a
+// correction are differences.
+func (b *InvoiceBuilder) ExpectTotals(totals Totals) *InvoiceBuilder {
+	b.expected = totals
+	return b
+}
+
+// Build checks the invoice and computes its totals. If anything is wrong, the
+// error is a [*ValidationError] with all problems.
+func (b *InvoiceBuilder) Build() (*Faktura, error) {
+	return b.assemble(time.Now())
+}
+
+// BuildXML is [InvoiceBuilder.Build] followed by [MarshalXML].
 func (b *InvoiceBuilder) BuildXML() ([]byte, error) {
 	f, err := b.Build()
 	if err != nil {
@@ -124,190 +286,4 @@ func (b *InvoiceBuilder) BuildXML() ([]byte, error) {
 	return MarshalXML(f)
 }
 
-// assemble constructs the Faktura struct from builder fields without validation.
-func (b *InvoiceBuilder) assemble() *Faktura {
-	now := time.Now()
-
-	// Build line items, computing VAT summary in the same pass.
-	vatBases := make(map[string]float64)   // rate key -> net base sum
-	vatAmounts := make(map[string]float64) // rate key -> VAT amount sum
-	var grossTotal float64
-
-	wierszeList := make([]FaWiersz, len(b.items))
-	for i, item := range b.items {
-		w := FaWiersz{
-			NrWierszaFa: uint32(i + 1),
-			P_7:         item.Description,
-			P_12:        item.VATRate,
-		}
-		if item.Unit != "" {
-			w.P_8A = ptr(item.Unit)
-		}
-		if item.Quantity != "" {
-			w.P_8B = ptr(item.Quantity)
-		}
-		if item.UnitNetPrice != "" {
-			w.P_9A = ptr(item.UnitNetPrice)
-		}
-		if item.NetValue != "" {
-			w.P_11 = ptr(item.NetValue)
-		}
-		wierszeList[i] = w
-
-		// Accumulate VAT summary.
-		netVal, _ := strconv.ParseFloat(item.NetValue, 64)
-		rateKey, vatPct := vatRatePercent(item.VATRate)
-		vatAmt := netVal * vatPct / 100
-		vatBases[rateKey] += netVal
-		vatAmounts[rateKey] += vatAmt
-		grossTotal += netVal + vatAmt
-	}
-
-	fa := Fa{
-		KodWaluty: b.currency,
-		P_1:       formatDate(b.issueDate),
-		P_2:       b.number,
-		P_15:      fmt.Sprintf("%.2f", grossTotal),
-		Adnotacje: Adnotacje{
-			P_16:                 Nie,
-			P_17:                 Nie,
-			P_18:                 Nie,
-			P_18A:                Nie,
-			Zwolnienie:           Zwolnienie{P_19N: ptr(Tak)},
-			NoweSrodkiTransportu: NoweSrodkiTransportu{P_22N: ptr(Tak)},
-			P_23:                 Nie,
-			PMarzy:               PMarzy{P_PMarzyN: ptr(Tak)},
-		},
-		RodzajFaktury: RodzajVAT,
-		FaWiersz:      wierszeList,
-	}
-
-	if !b.saleDate.IsZero() {
-		fa.P_6 = ptr(formatDate(b.saleDate))
-	}
-
-	populateVATSummary(&fa, vatBases, vatAmounts)
-
-	if b.paymentMethod != "" || !b.paymentDue.IsZero() || b.bankAccount != "" {
-		platnosc := &Platnosc{}
-		if !b.paymentDue.IsZero() {
-			platnosc.TerminPlatnosci = []TerminPlatnosci{
-				{Termin: formatDate(b.paymentDue)},
-			}
-		}
-		if b.paymentMethod != "" {
-			platnosc.FormaPlatnosci = ptr(b.paymentMethod)
-		}
-		if b.bankAccount != "" {
-			platnosc.RachunekBankowy = []RachunekBankowy{{NrRB: b.bankAccount}}
-		}
-		fa.Platnosc = platnosc
-	}
-
-	f := &Faktura{
-		Naglowek: Naglowek{
-			KodFormularza: KodFormularza{
-				KodSystemowy: "FA (3)",
-				WersjaSchemy: "1-0E",
-				Value:        "FA",
-			},
-			WariantFormularza: 3,
-			DataWytworzeniaFa: now.Format("2006-01-02T15:04:05"),
-		},
-		Podmiot1: Podmiot1{
-			DaneIdentyfikacyjne: DaneIdentyfikacyjne{
-				NIP:   b.sellerNIP,
-				Nazwa: b.sellerName,
-			},
-			Adres: b.sellerAddress,
-		},
-		Fa: fa,
-	}
-
-	if b.buyerName != "" || b.buyerNIP != "" {
-		nip := b.buyerNIP
-		f.Podmiot2 = &Podmiot2{
-			DaneIdentyfikacyjne: DaneIdentyfikacyjnePodmiot2{
-				NIP:   &nip,
-				Nazwa: b.buyerName,
-			},
-			Adres: b.buyerAddress,
-			JST:   JSTNie,
-			GV:    GVNie,
-		}
-	}
-
-	return f
-}
-
-// vatRatePercent returns a canonical rate key and the numeric VAT percentage
-// for the given rate code. Non-numeric/exempt rates return 0 as percentage.
-func vatRatePercent(rate string) (key string, pct float64) {
-	switch rate {
-	case Stawka23:
-		return "23", 23
-	case Stawka8:
-		return "8", 8
-	case Stawka5:
-		return "5", 5
-	case Stawka0:
-		return "0", 0
-	case StawkaZW:
-		return "ZW", 0
-	case StawkaOO:
-		return "OO", 0
-	case StawkaNP:
-		return "NP", 0
-	case StawkaNN:
-		return "NN", 0
-	default:
-		pct, _ = strconv.ParseFloat(rate, 64)
-		return rate, pct
-	}
-}
-
-// populateVATSummary sets the per-rate summary fields (P_13_x, P_14_x) on fa.
-// Field assignments match the FA(3) v1-0E schema sequence.
-func populateVATSummary(fa *Fa, bases, amounts map[string]float64) {
-	type rateMapping struct {
-		key    string
-		base   **string
-		amount **string
-	}
-	mappings := []rateMapping{
-		{"23", &fa.P_13_1, &fa.P_14_1},
-		{"8", &fa.P_13_2, &fa.P_14_2},
-		{"5", &fa.P_13_3, &fa.P_14_3},
-	}
-	for _, m := range mappings {
-		if v, ok := bases[m.key]; ok {
-			*m.base = ptr(fmt.Sprintf("%.2f", v))
-			*m.amount = ptr(fmt.Sprintf("%.2f", amounts[m.key]))
-		}
-	}
-	// 0% domestic supplies go into P_13_6_1 (no VAT amount field for 0% rate).
-	if v, ok := bases["0"]; ok {
-		fa.P_13_6_1 = ptr(fmt.Sprintf("%.2f", v))
-	}
-	// VAT-exempt (ZW) → P_13_7; outside-territory (OO/NP) → P_13_8.
-	if v, ok := bases["ZW"]; ok {
-		fa.P_13_7 = ptr(fmt.Sprintf("%.2f", v))
-	}
-	if v, ok := bases["OO"]; ok {
-		fa.P_13_8 = ptr(fmt.Sprintf("%.2f", v))
-	}
-	if v, ok := bases["NP"]; ok {
-		fa.P_13_8 = ptr(fmt.Sprintf("%.2f", v))
-	}
-}
-
-// ptr returns a pointer to a copy of s.
 func ptr(s string) *string { return &s }
-
-// formatDate formats t as YYYY-MM-DD. Returns an empty string for zero time.
-func formatDate(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.Format("2006-01-02")
-}
