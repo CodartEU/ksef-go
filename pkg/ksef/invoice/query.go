@@ -519,12 +519,16 @@ func (r *queryMetadataResponse) toQueryResult(pageOffset int32) *QueryResult {
 	for i, w := range r.Invoices {
 		invoices[i] = w.toInvoiceMetadata()
 	}
+	nextPageOffset := pageOffset
+	if r.HasMore {
+		nextPageOffset++ // KSeF counts pages, not invoices
+	}
 	return &QueryResult{
 		HasMore:                 r.HasMore,
 		IsTruncated:             r.IsTruncated,
 		PermanentStorageHwmDate: r.PermanentStorageHwmDate,
 		Invoices:                invoices,
-		NextPageOffset:          pageOffset + int32(len(invoices)),
+		NextPageOffset:          nextPageOffset,
 	}
 }
 

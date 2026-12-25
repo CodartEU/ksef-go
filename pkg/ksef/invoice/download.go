@@ -13,6 +13,9 @@ import (
 // ksefNumber from the KSeF repository. Of the session s it only uses the access
 // token.
 //
+// An invoice that was just accepted may not be available yet. The error is then
+// a [*ksef.KSeFError] with the exception code 21165; try again later.
+//
 // The returned bytes are the raw XML content of the invoice.
 func (m *Manager) DownloadInvoice(ctx context.Context, s *session.OnlineSession, ksefNumber string) ([]byte, error) {
 	data, err := m.download(ctx, s, "/invoices/ksef/"+ksefNumber)
@@ -44,6 +47,8 @@ func (m *Manager) download(ctx context.Context, s *session.OnlineSession, path s
 		Method:      http.MethodGet,
 		Path:        path,
 		AccessToken: s.AccessToken(),
-		Header:      http.Header{"Accept": {"application/xml"}},
+		// Errors are JSON. If only XML is accepted, KSeF answers with HTTP 406
+		// instead of the reason.
+		Header: http.Header{"Accept": {"application/xml, application/json"}},
 	})
 }
