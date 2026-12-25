@@ -514,3 +514,12 @@ func TestRates_CoverSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestBuild_NetValueIsRequired(t *testing.T) {
+	// It is not computed from quantity and price.
+	_, err := testInvoice(
+		item("1.00", "23"),
+		LineItem{Description: "x", Quantity: "2", UnitNetPrice: "3.00", VATRate: "23"},
+	).Build()
+	wantErrors(t, err, "required Fa/FaWiersz/P_11 2")
+}
