@@ -28,6 +28,9 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
+      - name: Install xmllint
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libxml2-utils
+
       - name: Build
         run: go build ./...
 
