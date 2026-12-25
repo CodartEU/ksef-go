@@ -67,6 +67,12 @@ func priced(quantity, price, net, rate string) LineItem {
 	return i
 }
 
+// annex15 marks a line as goods or services of annex 15 of the VAT Act.
+func annex15(i LineItem) LineItem {
+	i.Annex15 = true
+	return i
+}
+
 func mustBuildXML(t *testing.T, b *InvoiceBuilder) []byte {
 	t.Helper()
 	doc, err := b.BuildXML()
@@ -116,7 +122,10 @@ func (c *invoiceCase) addItems(b *InvoiceBuilder) *InvoiceBuilder {
 }
 
 func supportedInvoices() []invoiceCase {
-	return slices.Concat(taxedInvoices(), untaxedInvoices(), otherInvoices(), supportedCorrections())
+	return slices.Concat(
+		taxedInvoices(), untaxedInvoices(), otherInvoices(),
+		annotatedInvoices(), selfBilledInvoices(), supportedCorrections(),
+	)
 }
 
 // taxedInvoices are in PLN and have VAT.
@@ -293,6 +302,81 @@ func otherInvoices() []invoiceCase {
 			},
 			items: []LineItem{item("100.00", "23")},
 			want:  map[string]string{"JST": "1", "GV": "1"},
+		},
+	}
+}
+
+// annotatedInvoices have annotations that the caller sets. Net 12195.12 and
+// 12195.13 with 23% VAT are 15000.00 and 15000.01, the last amount that does not
+// need split payment and the first one that does.
+func annotatedInvoices() []invoiceCase {
+	splitPayment := func(b *InvoiceBuilder) { b.SetSplitPayment(true) }
+	return []invoiceCase{
+		{
+			name:  "split payment, annex 15 above 15000.00",
+			setup: splitPayment,
+			items: []LineItem{annex15(item("12195.13", "23"))},
+			want: map[string]string{
+				"P_15": "15000.01", "P_12_Zal_15": "1",
+				"P_16": "2", "P_17": "2", "P_18": "2", "P_18A": "1", "P_23": "2",
+			},
+		},
+		{
+			name:  "no split payment, annex 15 up to 15000.00",
+			items: []LineItem{annex15(item("12195.12", "23"))},
+			want:  map[string]string{"P_15": "15000.00", "P_12_Zal_15": "1", "P_18A": "2"},
+		},
+		{
+			name:  "no split payment, above 15000.00 without annex 15",
+			items: []LineItem{item("12195.13", "23")},
+			want:  map[string]string{"P_15": "15000.01", "P_12_Zal_15": "", "P_18A": "2"},
+		},
+		{
+			name:  "split payment without annex 15",
+			setup: splitPayment,
+			items: []LineItem{item("100.00", "23")},
+			want:  map[string]string{"P_15": "123.00", "P_12_Zal_15": "", "P_18A": "1"},
+		},
+		{
+			name:  "no split payment, annex 15 in a foreign currency",
+			setup: func(b *InvoiceBuilder) { b.SetCurrency("EUR").SetExchangeRate("4.2567") },
+			items: []LineItem{annex15(item("12195.13", "23"))},
+			want:  map[string]string{"KodWaluty": "EUR", "P_15": "15000.01", "P_12_Zal_15": "1", "P_18A": "2"},
+		},
+		{
+			name:  "cash method",
+			setup: func(b *InvoiceBuilder) { b.SetCashMethod(true) },
+			items: []LineItem{item("100.00", "23")},
+			want:  map[string]string{"P_16": "1", "P_17": "2", "P_18": "2", "P_18A": "2", "P_23": "2"},
+		},
+		{
+			name:  "correction: no split payment, annex 15 above 15000.00",
+			items: []LineItem{item("100.00", "23")},
+			correct: func(b *InvoiceBuilder) {
+				b.CorrectItem(item("100.00", "23"), item("100.00", "23")).AddItem(annex15(item("12195.13", "23")))
+			},
+			want: map[string]string{"P_15": "15000.01", "P_12_Zal_15": "1", "P_18A": "2"},
+		},
+		{
+			name:  "correction: split payment, annex 15 on the state before only",
+			setup: splitPayment,
+			items: []LineItem{annex15(item("12195.13", "23"))},
+			correct: func(b *InvoiceBuilder) {
+				b.CorrectItem(annex15(item("12195.13", "23")), item("100.00", "23"))
+			},
+			want: map[string]string{"P_15": "-14877.01", "P_12_Zal_15": "1", "P_18A": "1"},
+		},
+	}
+}
+
+// selfBilledInvoices are apart because KSeF accepts them only from the buyer.
+func selfBilledInvoices() []invoiceCase {
+	return []invoiceCase{
+		{
+			name:  "self-billing",
+			setup: func(b *InvoiceBuilder) { b.SetSelfBilling(true) },
+			items: []LineItem{item("100.00", "23")},
+			want:  map[string]string{"P_16": "2", "P_17": "1", "P_18": "2", "P_18A": "2", "P_23": "2"},
 		},
 	}
 }

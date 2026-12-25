@@ -10,10 +10,10 @@ import "time"
 // The builder does not support advance payment and settlement invoices, gross
 // prices (art. 106e ust. 7 and 8), the flat rate for taxis, margin schemes, OSS
 // and corrections of seller or buyer data. It always states that the invoice is
-// not under the cash method (P_16), self-billing (P_17), mandatory split payment
-// (P_18A), a triangular transaction (P_23) or a supply of new means of transport
+// not a triangular transaction (P_23) or a supply of new means of transport
 // (P_22N). If one of these applies, change the result of Build before passing it
-// to [MarshalXML].
+// to [MarshalXML]. Split payment, the cash method and self-billing are "no" unless
+// they are set.
 type InvoiceBuilder struct {
 	invoiceType string
 
@@ -32,6 +32,9 @@ type InvoiceBuilder struct {
 	vatPerLine             bool
 	exemption              Exemption
 	reverseCharge          *bool
+	splitPayment           bool
+	cashMethod             bool
+	selfBilling            bool
 	correction             *CorrectedInvoice
 	lines                  []builderLine
 	expected               Totals
@@ -63,6 +66,10 @@ type LineItem struct {
 	NetValue string
 	// VATRate is the rate (P_12), one of the Stawka constants, required.
 	VATRate string
+	// Annex15 marks goods and services listed in annex 15 of the VAT Act
+	// (P_12_Zal_15). The builder does not recognize them. With such a line an invoice
+	// may need [InvoiceBuilder.SetSplitPayment].
+	Annex15 bool
 
 	// UnitGrossPrice (P_9B) and GrossValue (P_11A) are not supported yet: Build
 	// returns a [CodeUnsupported] if one of them is set.
@@ -229,6 +236,45 @@ func (b *InvoiceBuilder) SetExemption(exemption Exemption) *InvoiceBuilder {
 // but none with [StawkaOO] or [StawkaNPII], which always mean reverse charge.
 func (b *InvoiceBuilder) SetReverseCharge(reverseCharge bool) *InvoiceBuilder {
 	b.reverseCharge = &reverseCharge
+	return b
+}
+
+// SetSplitPayment sets whether the invoice is under the mandatory split payment
+// (P_18A, "mechanizm podzielonej płatności"). The default is no. It is allowed
+// without a line of annex 15, too.
+//
+// On an invoice of type VAT in PLN it is required if P_15 is above 15000.00 and
+// at least one line has [LineItem.Annex15]. Without it, or with false, Build
+// returns a [CodeRequired]. The schema limits this to supplies to taxable
+// persons, but the builder cannot tell whether the buyer is one, so it does not
+// make an exception.
+//
+// In these cases the builder checks nothing and the caller has to decide:
+//   - In a foreign currency, because the limit is the equivalent of 15000 PLN, and
+//     the builder does not convert P_15.
+//   - On a correction, because its P_15 is only the difference to the original.
+func (b *InvoiceBuilder) SetSplitPayment(splitPayment bool) *InvoiceBuilder {
+	b.splitPayment = splitPayment
+	return b
+}
+
+// SetCashMethod sets whether the invoice is under the cash method (P_16, "metoda
+// kasowa"), that is, art. 19a ust. 5 pkt 1 or art. 21 ust. 1 applies. The default
+// is no.
+func (b *InvoiceBuilder) SetCashMethod(cashMethod bool) *InvoiceBuilder {
+	b.cashMethod = cashMethod
+	return b
+}
+
+// SetSelfBilling sets whether the buyer issues the invoice in the name of the
+// seller (P_17, "samofakturowanie", art. 106d ust. 1). The default is no. Seller
+// and buyer keep their roles in [InvoiceBuilder.SetSeller] and
+// [InvoiceBuilder.SetBuyer].
+//
+// KSeF refuses such an invoice in a session of the seller. The buyer has to send
+// it, and needs the permission SelfInvoicing of the seller in KSeF.
+func (b *InvoiceBuilder) SetSelfBilling(selfBilling bool) *InvoiceBuilder {
+	b.selfBilling = selfBilling
 	return b
 }
 

@@ -296,13 +296,13 @@ inv, err := fa3.NewInvoiceBuilder().
 The builder supports invoices of the types VAT and KOR. It returns an error for
 advance payment and settlement invoices (ZAL, ROZ), gross prices (art. 106e
 ust. 7 and 8) and the flat rate for taxis. It always states that the invoice is
-not under the cash method, self-billing, mandatory split payment, a triangular
-transaction, a margin scheme or a supply of new means of transport. If one of
-these applies, change the `*fa3.Faktura` before `fa3.MarshalXML`: its types have
-all elements of the schema.
+not a triangular transaction, a margin scheme or a supply of new means of
+transport. If one of these applies, change the `*fa3.Faktura` before
+`fa3.MarshalXML`: its types have all elements of the schema.
 
 > The builder checks the structure of an invoice and its arithmetic. It does not
-> check whether you chose the right rate, exemption or kind of correction.
+> check whether you chose the right rate, exemption or kind of correction, or
+> whether annex 15 lists the goods or services.
 
 ### Amounts
 
@@ -334,6 +334,29 @@ error. Results are rounded to 2 decimal places, half away from zero.
 | `fa3.StawkaNPII` | `np II` | `P_13_9` | Services under art. 100 ust. 1 pkt 4; sets `P_18` |
 | `fa3.StawkaOO` | `oo` | `P_13_10` | Domestic reverse charge; sets `P_18` |
 | `fa3.Stawka4`, `fa3.Stawka3` | `4`, `3` | – | Not supported |
+
+### Split payment, cash method and self-billing
+
+These annotations are "no" unless you set them:
+
+| Method | Field | Meaning |
+| --- | --- | --- |
+| `SetSplitPayment(true)` | `P_18A` | Mandatory split payment ("mechanizm podzielonej płatności") |
+| `SetCashMethod(true)` | `P_16` | Cash method ("metoda kasowa") |
+| `SetSelfBilling(true)` | `P_17` | The buyer issues the invoice in the name of the seller ("samofakturowanie") |
+
+Set `Annex15: true` on a `fa3.LineItem` with goods or services listed in annex 15
+of the VAT Act (`P_12_Zal_15`). If an invoice (VAT) in PLN has such a line and
+`P_15` is above 15000.00, `Build` returns a `fa3.CodeRequired` for
+`Fa/Adnotacje/P_18A` unless split payment is set. The rule does not depend on the
+buyer, although the schema limits it to supplies to taxable persons.
+
+In a foreign currency and on corrections the builder does not check this, and you
+have to decide: the limit is an equivalent in PLN, and `P_15` of a correction is
+only a difference. Split payment without a line of annex 15 is allowed.
+
+KSeF accepts a self-billed invoice only in a session of the buyer, who needs the
+permission `SelfInvoicing` of the seller.
 
 ### Buyers
 

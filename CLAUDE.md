@@ -110,9 +110,14 @@ ksef-go/
   states like invoices and subtracts them
 - Do not guess tax rules. If the schema does not answer a question, return an error or
   let the caller decide, and say so in the godoc
+- `P_16`, `P_17` and `P_18A` are "no" unless the caller sets them. The only rule about
+  them: type VAT, PLN, `P_15` above 15000.00 and a line with `Annex15` need `P_18A`. In a
+  foreign currency and on corrections the caller decides
 - Report every problem as a `FieldError` with the schema path; do not stop at the first
 - A new kind of invoice needs a case in `cases_test.go`: it is validated against the XSD
-  and, with `KSEF_INTEGRATION=true`, sent to the KSeF test environment
+  and, with `KSEF_INTEGRATION=true`, sent to the KSeF test environment. Self-billed
+  invoices go to `selfBilledInvoices`: KSeF accepts them only from the buyer, with the
+  permission `SelfInvoicing` of the seller
 - The tests need `xmllint` (package `libxml2-utils`, part of macOS). Without it they are
   skipped locally, but fail in CI
 - `KSEF_INTEGRATION=true go test -run Integration ./pkg/ksef/fa3` needs no account: the
