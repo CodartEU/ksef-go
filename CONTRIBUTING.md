@@ -58,6 +58,10 @@ go test ./...
 All unit tests use only the standard library `testing` package and run without
 any external services or credentials. They must pass before a PR is merged.
 
+The tests of `pkg/ksef/fa3` validate invoices against the XSD with `xmllint`, which
+is part of macOS and of the package `libxml2-utils` on Debian and Ubuntu. They are
+skipped if it is missing, except in CI.
+
 ### Race detector
 
 ```bash
@@ -96,9 +100,16 @@ Register a free test account at [ksef-test.mf.gov.pl](https://ksef-test.mf.gov.p
 
 ```bash
 export KSEF_INTEGRATION=true
-export KSEF_TEST_NIP=1234567890
+export KSEF_TEST_NIP=9990000014
 export KSEF_TEST_TOKEN=your-token-here
 go test -v -timeout 10m ./pkg/ksef/...
+```
+
+The integration test of the invoice builder needs no account, only
+`KSEF_INTEGRATION=true`:
+
+```bash
+KSEF_INTEGRATION=true go test -v -run Integration ./pkg/ksef/fa3
 ```
 
 Integration tests are not required to pass for contributor PRs — they run in CI
@@ -107,7 +118,7 @@ only when a maintainer triggers them with live credentials.
 ### Running an example
 
 ```bash
-export KSEF_NIP=1234567890
+export KSEF_NIP=9990000014
 export KSEF_TOKEN=your-token-here
 go run examples/basic/main.go
 ```

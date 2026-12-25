@@ -24,8 +24,8 @@ without CGO and with minimal third-party dependencies.
 | Invoice query with rich filtering | ✅ Implemented |
 | Invoice XML download from repository | ✅ Implemented |
 | UPO (official receipt) download | ✅ Implemented |
-| FA(3) invoice builder (Go structs → XML) | ✅ Implemented |
-| FA(3) invoice validation | ✅ Implemented |
+| FA(3) invoice builder: invoices (VAT) and corrections (KOR), with exact totals and validation | ✅ Implemented |
+| FA(3) advance payment and settlement invoices, gross prices | 🔜 Planned |
 | Automatic retry with exponential backoff | ✅ Implemented |
 | Structured logging via `log/slog` | ✅ Implemented |
 | Integration tests against KSeF test env | ✅ Implemented |
@@ -90,7 +90,7 @@ func main() {
 
     // 3. Authenticate with a KSeF API token.
     authResult, err := auth.NewTokenAuthenticator(hc, pubKey).
-        Authenticate(ctx, "1234567890" /* NIP */, os.Getenv("KSEF_TOKEN"))
+        Authenticate(ctx, "9990000014" /* NIP */, os.Getenv("KSEF_TOKEN"))
     if err != nil {
         log.Fatal(err)
     }
@@ -117,15 +117,17 @@ func main() {
 
     // 6. Build a FA(3) invoice.
     invoiceXML, err := fa3.NewInvoiceBuilder().
-        SetSeller("Moja Firma Sp. z o.o.", "1234567890", fa3.Adres{
-            KodKraju: "PL",
-            AdresL1:  "ul. Testowa 1",
-            AdresL2:  strptr("00-001 Warszawa"),
+        SetSeller("Moja Firma Sp. z o.o.", "9990000014", fa3.Adres{
+            KodKraju: "PL", AdresL1: "ul. Testowa 1, 00-001 Warszawa",
+        }).
+        SetBuyer(fa3.Buyer{
+            Name: "Nabywca S.A.", NIP: "9990000020",
+            Address: fa3.Adres{KodKraju: "PL", AdresL1: "ul. Kupiecka 1, 30-001 Kraków"},
         }).
         SetInvoiceNumber("FV/2026/001").
         SetDates(time.Now(), time.Now()).
         AddItem(fa3.LineItem{
-            Description: "Usługa doradcza", Unit: "godz",
+            Description: "Usługa doradcza", Unit: "godz.",
             Quantity: "8", UnitNetPrice: "200.00",
             NetValue: "1600.00", VATRate: fa3.Stawka23,
         }).
@@ -163,7 +165,7 @@ certPEM, _ := os.ReadFile("cert.pem")
 keyPEM, _ := os.ReadFile("key.pem")
 
 authResult, err := auth.NewXAdESAuthenticator(hc).
-    Authenticate(ctx, "1234567890" /* NIP */, certPEM, keyPEM)
+    Authenticate(ctx, "9990000014" /* NIP */, certPEM, keyPEM)
 ```
 
 | Key | Signature algorithm |
@@ -237,6 +239,10 @@ The examples and integration tests read the following environment variables:
 
 \* At least one credential set (`KSEF_TEST_TOKEN` or cert+key pair) must be provided.
 
+The integration test of the invoice builder (`pkg/ksef/fa3/integration_test.go`)
+only needs `KSEF_INTEGRATION=true`. It makes up NIPs, signs its own certificates
+and sends an invoice of every supported kind to the test environment.
+
 ## Environments
 
 | Constant | Base URL | Purpose |
@@ -256,67 +262,150 @@ pkg/ksef/           Main entry point — NewClient, Environment, Option
 pkg/ksef/auth/      Authentication: TokenAuthenticator, XAdESAuthenticator
 pkg/ksef/session/   Session management: Manager, OnlineSession
 pkg/ksef/invoice/   Invoice operations: submit, status, query, download
-pkg/ksef/fa3/       FA(3) invoice schema: builder, types, marshal, validate
+pkg/ksef/fa3/       FA(3) invoice schema: builder with validation, types, marshal
 pkg/ksef/crypto/    Cryptography helpers: AES-256-CBC, RSA-OAEP, XAdES
 ```
 
 ## FA(3) invoice builder
 
 ```go
-street := "ul. Przykładowa"
-invoice, err := fa3.NewInvoiceBuilder().
-    SetSeller("Sprzedawca Sp. z o.o.", "1234567890", fa3.Adres{
-        KodKraju: "PL",
-        AdresL1:  "ul. Przykładowa 1",
-        AdresL2:  strptr("00-001 Warszawa"),
+inv, err := fa3.NewInvoiceBuilder().
+    SetSeller("Sprzedawca Sp. z o.o.", "9990000014", fa3.Adres{
+        KodKraju: "PL", AdresL1: "ul. Przykładowa 1, 00-001 Warszawa",
     }).
-    SetBuyer("Nabywca S.A.", "9876543210", fa3.Adres{ /* ... */ }).
+    SetBuyer(fa3.Buyer{
+        Name: "Nabywca S.A.", NIP: "9990000020",
+        Address: fa3.Adres{KodKraju: "PL", AdresL1: "ul. Kupiecka 1, 30-001 Kraków"},
+    }).
     SetInvoiceNumber("FV/2026/001").
-    SetDates(time.Now(), time.Now()).
-    SetPayment(fa3.PlatnoscPrzelew, time.Now().Add(14*24*time.Hour), "PL61...").
-    SetCurrency("PLN"). // optional — PLN is the default
+    SetDates(time.Now(), time.Now()). // date of issue, date of supply
+    SetPayment(fa3.PlatnoscPrzelew, time.Now().AddDate(0, 0, 14), "PL61109010140000071219812874").
     AddItem(fa3.LineItem{
-        Description:  "Towar A",
-        Unit:         "szt",
-        Quantity:     "10",
-        UnitNetPrice: "100.00",
-        NetValue:     "1000.00",
-        VATRate:      fa3.Stawka23, // 23 %
+        Description: "Towar A", Unit: "szt.",
+        Quantity: "10", UnitNetPrice: "100.00", NetValue: "1000.00",
+        VATRate: fa3.Stawka23,
     }).
     AddItem(fa3.LineItem{
-        Description:  "Towar B (stawka 8%)",
-        Unit:         "szt",
-        Quantity:     "5",
-        UnitNetPrice: "50.00",
-        NetValue:     "250.00",
-        VATRate:      fa3.Stawka8, // 8 %
+        Description: "Towar B", Unit: "szt.",
+        Quantity: "5", UnitNetPrice: "50.00", NetValue: "250.00",
+        VATRate: fa3.Stawka8,
     }).
-    Build() // returns (*fa3.Faktura, error); use BuildXML() to get []byte directly
+    Build() // returns (*fa3.Faktura, error); BuildXML returns the XML
 ```
 
-### VAT rate constants
+The builder supports invoices of the types VAT and KOR. It returns an error for
+advance payment and settlement invoices (ZAL, ROZ), gross prices (art. 106e
+ust. 7 and 8) and the flat rate for taxis. It always states that the invoice is
+not under the cash method, self-billing, mandatory split payment, a triangular
+transaction, a margin scheme or a supply of new means of transport. If one of
+these applies, change the `*fa3.Faktura` before `fa3.MarshalXML`: its types have
+all elements of the schema.
 
-| Constant | Rate |
-| --- | --- |
-| `fa3.Stawka23` | 23 % (standard) |
-| `fa3.Stawka8` | 8 % (reduced) |
-| `fa3.Stawka5` | 5 % (reduced) |
-| `fa3.Stawka0` | 0 % |
-| `fa3.StawkaZW` | Exempt (zwolniony) |
-| `fa3.StawkaNP` | Non-taxable (niepodlegający) |
-| `fa3.StawkaOO` | Outside scope (poza VAT) |
-| `fa3.StawkaNN` | Not applicable (nie dotyczy) |
+> The builder checks the structure of an invoice and its arithmetic. It does not
+> check whether you chose the right rate, exemption or kind of correction.
 
-### Payment method constants
+### Amounts
+
+Amounts are decimal strings such as `"1234.50"` and are computed exactly.
+Anything that the patterns of the schema refuse, for example `"1234,50"`, is an
+error. Results are rounded to 2 decimal places, half away from zero.
+
+- `NetValue` is required. If quantity and unit price are given, it must be their
+  product less `Discount`, which is for the whole line.
+- VAT is computed from the sum of the net values of each rate. With
+  `SetVATPerLine(true)` it is computed for each line and then added up (art. 106e
+  ust. 10).
+- `P_15` is the sum of the `P_13` and `P_14` fields as they are printed.
+- With `ExpectTotals(fa3.Totals{Net: "1250.00", VAT: "250.00", Gross: "1500.00"})`
+  the invoice is refused if your own totals differ.
+
+### VAT rates
+
+| Constant | `P_12` | Net in | Meaning and what else is needed |
+| --- | --- | --- | --- |
+| `fa3.Stawka23`, `fa3.Stawka22` | `23`, `22` | `P_13_1` | Standard rate |
+| `fa3.Stawka8`, `fa3.Stawka7` | `8`, `7` | `P_13_2` | First reduced rate |
+| `fa3.Stawka5` | `5` | `P_13_3` | Second reduced rate |
+| `fa3.Stawka0KR` | `0 KR` | `P_13_6_1` | 0% on domestic supplies |
+| `fa3.Stawka0WDT` | `0 WDT` | `P_13_6_2` | 0% on intra-Community supplies of goods |
+| `fa3.Stawka0EX` | `0 EX` | `P_13_6_3` | 0% on exports of goods |
+| `fa3.StawkaZW` | `zw` | `P_13_7` | Exempt; needs `SetExemption` with the legal basis |
+| `fa3.StawkaNPI` | `np I` | `P_13_8` | Supply outside Poland; needs `SetReverseCharge(true)` or `(false)` |
+| `fa3.StawkaNPII` | `np II` | `P_13_9` | Services under art. 100 ust. 1 pkt 4; sets `P_18` |
+| `fa3.StawkaOO` | `oo` | `P_13_10` | Domestic reverse charge; sets `P_18` |
+| `fa3.Stawka4`, `fa3.Stawka3` | `4`, `3` | – | Not supported |
+
+### Buyers
+
+A `fa3.Buyer` has exactly one of these identifiers: `NIP`; `EUPrefix` and
+`EUVATNumber`; `ID` with an optional `IDCountry`; or `NoID: true`. Set `JST` or
+`GV` if the invoice concerns a subunit of a local government or a member of a
+VAT group.
+
+### Foreign currencies
+
+```go
+b.SetCurrency("EUR").SetExchangeRate("4.2512") // PLN for 1 EUR
+```
+
+The exchange rate is required if the invoice has Polish VAT. It is printed on the
+lines with VAT, and the VAT of each rate is converted to PLN (`P_14_1W`, `P_14_2W`,
+`P_14_3W`).
+
+### Corrections
+
+```go
+b.CorrectInvoice(fa3.CorrectedInvoice{
+    Number:     "FV/2026/001",
+    IssueDate:  issued,
+    KSeFNumber: "9990000014-20260302-0123456789AB-CD", // or OutsideKSeF: true
+    Reason:     "Zwrot towaru",
+    Type:       fa3.KorektaDataKorekty,
+}).CorrectItem(before, after)
+```
+
+`CorrectItem` adds a line in the state before and after the correction, and
+`AddItem` a line that the original did not have. The totals are the differences
+between both states. List all lines of the original that have an affected rate,
+also those that do not change: VAT is rounded once per rate, so the difference
+could be wrong by a grosz otherwise. Data of the seller and the buyer cannot be
+corrected.
+
+### Payment methods
 
 | Constant | Method |
 | --- | --- |
 | `fa3.PlatnoscGotowka` | Cash |
 | `fa3.PlatnoscKarta` | Card |
+| `fa3.PlatnoscBon` | Voucher |
+| `fa3.PlatnoscCzek` | Check |
+| `fa3.PlatnoscKredyt` | Credit |
 | `fa3.PlatnoscPrzelew` | Bank transfer |
-| `fa3.PlatnoscCzek` | Cheque |
-| `fa3.PlatnoscBarter` | Barter |
-| `fa3.PlatnoscInna` | Other |
+| `fa3.PlatnoscMobilna` | Mobile payment |
+
+### Validation errors
+
+`Build` reports everything that is wrong at once, in a `*fa3.ValidationError`:
+
+```go
+var invalid *fa3.ValidationError
+if errors.As(err, &invalid) {
+    for _, e := range invalid.Errors {
+        fmt.Println(e.Code, e.Field, e.Line, e.Message)
+        // invalid Fa/FaWiersz/P_11 1 must be a decimal number like 1234.50 ...
+    }
+}
+```
+
+`Field` is the path in the schema and `Line` the number of the invoice line, or 0.
+
+| Code | Meaning |
+| --- | --- |
+| `fa3.CodeRequired` | A value is missing |
+| `fa3.CodeInvalid` | The schema refuses the value, or the check digit of a NIP is wrong |
+| `fa3.CodeUnsupported` | The schema allows it, but the builder does not support it |
+| `fa3.CodeConflict` | The value contradicts another one |
+| `fa3.CodeMismatch` | An amount differs from the computed one; see `Given` and `Computed` |
 
 ## Error handling
 
@@ -345,6 +434,7 @@ if errors.As(err, &rateLimitErr) {
 | `ksef.SessionError` | Session state violation |
 | `ksef.ValidationError` | Client-side or server-side validation failure |
 | `ksef.RateLimitError` | 429 Too Many Requests |
+| `fa3.ValidationError` | The invoice builder refuses an invoice, see [Validation errors](#validation-errors) |
 
 ## Rate limits
 
@@ -359,7 +449,7 @@ The HTTP client automatically retries `429` responses, honouring the
 ## FAQ
 
 **Q: Do I need a real company NIP to use this SDK?**
-No — the KSeF test environment accepts any valid 10-digit NIP format. Register a
+No — the KSeF test environment accepts any 10-digit NIP with a valid check digit. Register a
 test account at [ksef-test.mf.gov.pl](https://ksef-test.mf.gov.pl) to get credentials.
 
 **Q: Can I submit invoices without opening a session first?**
