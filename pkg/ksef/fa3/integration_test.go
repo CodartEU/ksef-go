@@ -27,8 +27,8 @@ const ksefTestHost = "api-test.ksef.mf.gov.pl"
 
 // TestIntegration_KSeFAcceptsInvoices sends every invoice of supportedInvoices
 // to the KSeF test environment. Corrections refer to an invoice that was sent
-// just before. The NIPs are made up and the certificates self-signed, so it
-// needs no account:
+// just before. Self-billed invoices are sent by the buyer. The NIPs are made up
+// and the certificates self-signed, so it needs no account:
 //
 //	KSEF_INTEGRATION=true go test -run Integration ./pkg/ksef/fa3
 func TestIntegration_KSeFAcceptsInvoices(t *testing.T) {
@@ -40,6 +40,7 @@ func TestIntegration_KSeFAcceptsInvoices(t *testing.T) {
 		"taxed":       taxedInvoices(),
 		"untaxed":     untaxedInvoices(),
 		"other":       otherInvoices(),
+		"annotated":   annotatedInvoices(),
 		"corrections": supportedCorrections(),
 	}
 	for name, cases := range groups {
@@ -50,6 +51,20 @@ func TestIntegration_KSeFAcceptsInvoices(t *testing.T) {
 			openTestSession(ctx, t).sendCases(ctx, t, cases)
 		})
 	}
+
+	t.Run("self-billed", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		sellerNIP, k := madeUpNIP(), openTestSession(ctx, t)
+		grantSelfBilling(ctx, t, sellerNIP, k.nip)
+		buyer := testBuyer()
+		buyer.NIP = k.nip
+		for i, tc := range selfBilledInvoices() {
+			b := newTestInvoice(sellerNIP, fmt.Sprintf("FV/%d", i), time.Now()).SetBuyer(buyer)
+			k.waitUntilAccepted(ctx, t, k.send(ctx, t, tc.name, tc.buildOriginal(b)))
+		}
+	})
 
 	t.Run("original outside KSeF", func(t *testing.T) {
 		t.Parallel()
@@ -104,12 +119,14 @@ type sentInvoice struct {
 	name, reference string
 }
 
-func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
-	t.Helper()
-	hc := httpclient.New("https://"+ksefTestHost+"/v2",
+func newTestClient() *httpclient.Client {
+	return httpclient.New("https://"+ksefTestHost+"/v2",
 		&http.Client{Timeout: time.Minute, Transport: testEnvironmentOnly{}}, nil, httpclient.DefaultRetryConfig)
+}
 
-	nip := madeUpNIP()
+// logIn returns an access token of a company with a self-signed certificate.
+func logIn(ctx context.Context, t *testing.T, hc *httpclient.Client, nip string) string {
+	t.Helper()
 	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC(nip)
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +135,13 @@ func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return login.AccessToken
+}
+
+func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
+	t.Helper()
+	hc, nip := newTestClient(), madeUpNIP()
+	accessToken := logIn(ctx, t, hc, nip)
 
 	aesKey, err := ksefcrypto.GenerateAESKey()
 	if err != nil {
@@ -129,7 +153,7 @@ func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := session.NewManager(hc).OpenOnline(ctx, login.AccessToken, session.FormCodeFA3, session.EncryptionInfo{
+	s, err := session.NewManager(hc).OpenOnline(ctx, accessToken, session.FormCodeFA3, session.EncryptionInfo{
 		SymmetricKey: aesKey, InitializationVector: iv, EncryptedSymmetricKey: encryptedKey,
 	})
 	if err != nil {
@@ -171,6 +195,60 @@ func (k *ksefSession) waitUntilAccepted(ctx context.Context, t *testing.T, s sen
 	}
 	t.Logf("%-55s %d %s", s.name, status.Status.Code, status.KSeFNumber)
 	return status.KSeFNumber
+}
+
+// grantSelfBilling lets the buyer issue invoices in the name of the seller and
+// waits until KSeF has processed that.
+func grantSelfBilling(ctx context.Context, t *testing.T, sellerNIP, buyerNIP string) {
+	t.Helper()
+	hc := newTestClient()
+	headers := map[string]string{"Authorization": "Bearer " + logIn(ctx, t, hc, sellerNIP)}
+	grant := struct {
+		SubjectIdentifier map[string]string `json:"subjectIdentifier"`
+		Permission        string            `json:"permission"`
+		Description       string            `json:"description"`
+		SubjectDetails    map[string]string `json:"subjectDetails"`
+	}{
+		SubjectIdentifier: map[string]string{"type": "Nip", "value": buyerNIP},
+		Permission:        "SelfInvoicing",
+		Description:       "Test samofakturowania",
+		SubjectDetails:    map[string]string{"fullName": testBuyer().Name},
+	}
+	body, err := hc.Post(ctx, "/permissions/authorizations/grants", grant, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var operation struct {
+		ReferenceNumber string `json:"referenceNumber"`
+	}
+	if err = json.Unmarshal(body, &operation); err != nil {
+		t.Fatal(err)
+	}
+
+	for {
+		body, err = hc.Get(ctx, "/permissions/operations/"+operation.ReferenceNumber, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Status struct {
+				Code        int    `json:"code"`
+				Description string `json:"description"`
+			} `json:"status"`
+		}
+		if err = json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		const inProgress, done = 100, 200
+		switch result.Status.Code {
+		case done:
+			return
+		case inProgress:
+			time.Sleep(500 * time.Millisecond)
+		default:
+			t.Fatalf("grant SelfInvoicing: status %d %s", result.Status.Code, result.Status.Description)
+		}
+	}
 }
 
 // symmetricKeyEncryptionKey asks KSeF for its current public key.

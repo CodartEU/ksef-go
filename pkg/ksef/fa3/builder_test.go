@@ -33,6 +33,16 @@ func TestBuildXML_AnnotationsThatDoNotApply(t *testing.T) {
 	for _, name := range []string{"P_19N", "P_22N", "P_PMarzyN"} {
 		wantElement(t, doc, name, Tak)
 	}
+	wantElement(t, doc, "P_12_Zal_15", "")
+}
+
+func TestBuildXML_AnnotationsCanBeTakenBack(t *testing.T) {
+	doc := mustBuildXML(t, testInvoice(item("1.00", "23")).
+		SetSplitPayment(true).SetCashMethod(true).SetSelfBilling(true).
+		SetSplitPayment(false).SetCashMethod(false).SetSelfBilling(false))
+	for _, name := range []string{"P_16", "P_17", "P_18A"} {
+		wantElement(t, doc, name, Nie)
+	}
 }
 
 func TestBuildXML_SurvivesParsing(t *testing.T) {

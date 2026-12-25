@@ -44,6 +44,7 @@ func (b *InvoiceBuilder) assemble(now time.Time) (*Faktura, error) {
 	var net, vat, gross *big.Rat
 	if lines.complete {
 		net, vat, gross = b.addTotals(c, fa, lines, exchangeRate)
+		b.checkSplitPayment(c, lines, gross)
 	}
 	c.compareTotal("ExpectedTotals/Net", b.expected.Net, net)
 	c.compareTotal("ExpectedTotals/VAT", b.expected.VAT, vat)
@@ -252,6 +253,10 @@ func (l *checkedLines) hasRate(codes ...string) bool {
 	})
 }
 
+func (l *checkedLines) haveAnnex15() bool {
+	return slices.ContainsFunc(l.invoice, func(w FaWiersz) bool { return w.P_12_Zal_15 != nil })
+}
+
 func (l *checkedLines) haveVAT() bool {
 	return slices.ContainsFunc(l.tax, func(line taxLine) bool { return line.rate.percent > 0 })
 }
@@ -276,6 +281,9 @@ func (b *InvoiceBuilder) checkLines(c *checker) *checkedLines {
 			P_7:         ptr(c.text(field+"/P_7", number, line.Description, maxLongText)),
 			P_8A:        c.optionalText(field+"/P_8A", number, line.Unit, maxText),
 			P_12:        ptr(line.VATRate),
+		}
+		if line.Annex15 {
+			w.P_12_Zal_15 = ptr(Tak)
 		}
 		if line.before {
 			w.StanPrzed = ptr(Tak)
@@ -397,7 +405,8 @@ func (b *InvoiceBuilder) checkExchangeRate(c *checker, lines *checkedLines) *big
 
 func (b *InvoiceBuilder) annotations(c *checker, lines *checkedLines) Adnotacje {
 	a := Adnotacje{
-		P_16: Nie, P_17: Nie, P_18: Nie, P_18A: Nie, P_23: Nie,
+		P_16: yesOrNo(b.cashMethod), P_17: yesOrNo(b.selfBilling),
+		P_18: Nie, P_18A: yesOrNo(b.splitPayment), P_23: Nie,
 		Zwolnienie:           b.exemptionAnnotation(c, lines),
 		NoweSrodkiTransportu: NoweSrodkiTransportu{P_22N: ptr(Tak)},
 		PMarzy:               PMarzy{P_PMarzyN: ptr(Tak)},
@@ -406,6 +415,13 @@ func (b *InvoiceBuilder) annotations(c *checker, lines *checkedLines) Adnotacje 
 		a.P_18 = Tak
 	}
 	return a
+}
+
+func yesOrNo(yes bool) string {
+	if yes {
+		return Tak
+	}
+	return Nie
 }
 
 func (b *InvoiceBuilder) exemptionAnnotation(c *checker, lines *checkedLines) Zwolnienie {
@@ -456,6 +472,21 @@ func (b *InvoiceBuilder) isReverseCharge(c *checker, lines *checkedLines) bool {
 		c.add(CodeConflict, field, 0, "no line has the rate oo, np I or np II")
 	}
 	return false
+}
+
+// splitPaymentLimit is the P_15 in PLN above which an invoice with goods or
+// services of annex 15 needs the split payment.
+const splitPaymentLimit = 15000
+
+func (b *InvoiceBuilder) checkSplitPayment(c *checker, lines *checkedLines, gross *big.Rat) {
+	// The limit is in PLN, and P_15 of a correction is only a difference.
+	if b.splitPayment || b.invoiceType != RodzajVAT || b.currency != currencyPLN || !lines.haveAnnex15() {
+		return
+	}
+	if gross.Cmp(big.NewRat(splitPaymentLimit, 1)) > 0 {
+		c.add(CodeRequired, "Fa/Adnotacje/P_18A", 0,
+			"split payment is required above 15000.00 PLN with goods or services of annex 15")
+	}
 }
 
 // addTotals sets P_13_x, P_14_x and P_15 and returns the sums of P_13_x and of

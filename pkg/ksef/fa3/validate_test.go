@@ -287,6 +287,41 @@ func TestBuild_ReverseCharge(t *testing.T) {
 	wantElement(t, doc, "P_18", "1")
 }
 
+func TestBuild_SplitPayment(t *testing.T) {
+	const missing = "required Fa/Adnotacje/P_18A"
+	atLimit, aboveLimit := item("12195.12", "23"), item("12195.13", "23") // 15000.00 and 15000.01 with VAT
+	tests := map[string]struct {
+		invoice *InvoiceBuilder
+		want    []string
+	}{
+		"15000.00":              {testInvoice(annex15(atLimit)), nil},
+		"15000.01":              {testInvoice(annex15(aboveLimit)), []string{missing}},
+		"15000.01, no annex 15": {testInvoice(aboveLimit), nil},
+		"split payment":         {testInvoice(annex15(aboveLimit)).SetSplitPayment(true), nil},
+		"refused explicitly":    {testInvoice(annex15(aboveLimit)).SetSplitPayment(false), []string{missing}},
+		// The total of the invoice counts, not that of the marked lines.
+		"small line of annex 15": {
+			testInvoice(item("15000.00", "0 KR"), annex15(item("0.01", "0 KR"))), []string{missing},
+		},
+		"foreign currency": {
+			testInvoice(annex15(aboveLimit)).SetCurrency("EUR").SetExchangeRate("4.25"), nil,
+		},
+		"correction": {
+			testInvoice().CorrectInvoice(testCorrection()).
+				CorrectItem(annex15(item("0.00", "23")), annex15(aboveLimit)), nil,
+		},
+		"total not known": {
+			testInvoice(annex15(aboveLimit), item("1,00", "23")), []string{"invalid Fa/FaWiersz/P_11 2"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := tc.invoice.Build()
+			wantErrors(t, err, tc.want...)
+		})
+	}
+}
+
 func TestBuild_Currency(t *testing.T) {
 	const field = "Fa/FaWiersz/KursWaluty"
 	build := func(currency, exchangeRate, vatRate string) error {
