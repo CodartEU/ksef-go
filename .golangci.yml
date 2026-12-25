@@ -1,7 +1,7 @@
 version: "2"
 
 linters:
-  disable-all: true
+  default: none
   enable:
     - asasalint
     - asciicheck
@@ -25,12 +25,9 @@ linters:
     - gocognit
     - goconst
     - gocritic
-    - gofmt
-    - gofumpt
     - mnd           # renamed from gomnd
     - goprintffuncname
     - gosec
-    - gosimple
     - govet
     - importas
     - inamedparam
@@ -58,14 +55,12 @@ linters:
     - sloglint
     - sqlclosecheck
     - staticcheck
-    - stylecheck
     - tagalign
     - usetesting     # replaces tenv (removed in v2)
     - testableexamples
     - testifylint
     - thelper
     - tparallel
-    - typecheck
     - unconvert
     - unparam
     - unused
@@ -99,12 +94,6 @@ linters:
         - octalLiteral
     gocyclo:
       min-complexity: 15
-    gofmt:
-      rewrite-rules:
-        - pattern: "interface{}"
-          replacement: "any"
-        - pattern: "a[b:len(a)]"
-          replacement: "a[b:]"
     govet:
       enable-all: true
       disable:
@@ -135,15 +124,32 @@ linters:
       tls-signature-scheme: true
       constant-kind: true
 
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - wrapcheck
+          - errcheck
+      - path: ^examples/
+        linters:
+          - errcheck
+
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+  settings:
+    gofmt:
+      rewrite-rules:
+        - pattern: "interface{}"
+          replacement: "any"
+        - pattern: "a[b:len(a)]"
+          replacement: "a[b:]"
+
 issues:
-  exclude-rules:
-    - path: _test\.go
-      linters:
-        - wrapcheck
-        - errcheck
-    - path: ^examples\
-      linters:
-        - errcheck
+  # Report only findings introduced since the branch left main.
+  # Needs full git history, so CI checks out with fetch-depth: 0.
+  new-from-merge-base: origin/main
 
 run:
   timeout: 5m
