@@ -446,7 +446,7 @@ func buildSampleInvoice(sellerNIP string) ([]byte, error) {
 
 	return fa3.NewInvoiceBuilder().
 		SetSeller("Firma Testowa Sp. z o.o.", sellerNIP, sellerAddr).
-		SetBuyer("Kontrahent Testowy Sp. z o.o.", "9999999999", buyerAddr).
+		SetBuyer(fa3.Buyer{Name: "Kontrahent Testowy Sp. z o.o.", NIP: "9999999999", Address: buyerAddr}).
 		SetInvoiceNumber(invoiceNum).
 		SetDates(now, now).
 		SetPayment(

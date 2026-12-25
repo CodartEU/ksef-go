@@ -13,7 +13,7 @@
 //
 // Run:
 //
-//	KSEF_NIP=1234567890 KSEF_TOKEN=your-token go run examples/batch/main.go
+//	KSEF_NIP=9990000014 KSEF_TOKEN=your-token go run examples/batch/main.go
 package main
 
 import (
@@ -294,10 +294,14 @@ func buildInvoice(sellerNIP, sellerStreet string, spec invoiceSpec, now time.Tim
 			AdresL1:  sellerStreet + " 1",
 			AdresL2:  strptr("00-001 Warszawa"),
 		}).
-		SetBuyer(spec.buyerName, spec.buyerNIP, fa3.Adres{
-			KodKraju: "PL",
-			AdresL1:  "ul. Kupiecka 1",
-			AdresL2:  strptr("00-002 Warszawa"),
+		SetBuyer(fa3.Buyer{
+			Name: spec.buyerName,
+			NIP:  spec.buyerNIP,
+			Address: fa3.Adres{
+				KodKraju: "PL",
+				AdresL1:  "ul. Kupiecka 1",
+				AdresL2:  strptr("00-002 Warszawa"),
+			},
 		}).
 		SetInvoiceNumber(spec.number).
 		SetDates(now, now).

@@ -1,13 +1,15 @@
-// Package fa3 provides Go types for the FA(3) e-invoice XML schema used by the
-// Polish National e-Invoicing System (KSeF). The schema is published by the
-// Ministry of Finance at:
+// Package fa3 builds FA(3) e-invoices, the XML format of the Polish National
+// e-Invoicing System (KSeF). The Ministry of Finance publishes the schema at:
 //
 //	http://crd.gov.pl/wzor/2025/06/25/13775/
 //
-// FA(3) is the third revision of the structured invoice format (Faktura)
-// mandatory for VAT-registered entities in Poland. All monetary values are
-// represented as strings with up to two decimal places (e.g. "1234.56") to
-// preserve precision across serialisation boundaries.
+// Most callers only need [InvoiceBuilder]: it takes the data of an invoice,
+// computes the totals, checks everything and returns XML that is valid against
+// the schema. [Faktura] and the types below it mirror the complete schema, for
+// what the builder does not cover and for reading invoices.
+//
+// Amounts, prices, quantities and exchange rates are decimal strings such as
+// "1234.50". They are never converted to floating point.
 package fa3
 
 import "encoding/xml"
@@ -15,492 +17,461 @@ import "encoding/xml"
 // Namespace is the XML namespace for the FA(3) invoice schema.
 const Namespace = "http://crd.gov.pl/wzor/2025/06/25/13775/"
 
-// Invoice type (RodzajFaktury) constants.
+// Invoice types (RodzajFaktury).
 const (
 	// RodzajVAT is a standard VAT invoice.
 	RodzajVAT = "VAT"
-	// RodzajZAL is an advance payment invoice.
-	RodzajZAL = "ZAL"
-	// RodzajROZ is a settlement invoice for a prior advance.
-	RodzajROZ = "ROZ"
 	// RodzajKOR is a corrective invoice.
 	RodzajKOR = "KOR"
-	// RodzajKORZAL is a corrective advance payment invoice.
-	RodzajKORZAL = "KOR_ZAL"
-	// RodzajKORROZ is a corrective settlement invoice.
-	RodzajKORROZ = "KOR_ROZ"
-	// RodzajUPR is a simplified invoice (uproszczona).
+	// RodzajZAL is an advance payment invoice.
+	RodzajZAL = "ZAL"
+	// RodzajROZ is a settlement invoice for prior advances (art. 106f ust. 3).
+	RodzajROZ = "ROZ"
+	// RodzajUPR is a simplified invoice (art. 106e ust. 5 pkt 3).
 	RodzajUPR = "UPR"
+	// RodzajKORZAL corrects an advance payment invoice.
+	RodzajKORZAL = "KOR_ZAL"
+	// RodzajKORROZ corrects a settlement invoice.
+	RodzajKORROZ = "KOR_ROZ"
 )
 
-// VAT rate (P_12) constants used on line items and in summary fields.
+// Payment methods (FormaPlatnosci).
 const (
-	// Stawka23 is the standard 23% VAT rate.
-	Stawka23 = "23"
-	// Stawka8 is the reduced 8% VAT rate.
-	Stawka8 = "8"
-	// Stawka5 is the reduced 5% VAT rate.
-	Stawka5 = "5"
-	// Stawka0 is the zero-rate (0%) VAT.
-	Stawka0 = "0"
-	// StawkaZW indicates a VAT-exempt supply (zwolniony).
-	StawkaZW = "ZW"
-	// StawkaOO indicates a supply outside VAT scope (poza VAT).
-	StawkaOO = "OO"
-	// StawkaNP indicates a non-taxable supply (niepodlegający).
-	StawkaNP = "NP"
-	// StawkaNN indicates the rate is not applicable (nie dotyczy).
-	StawkaNN = "NN"
-)
-
-// Payment method (FormaPlatnosci) constants.
-const (
-	// PlatnoscGotowka is cash payment.
+	// PlatnoscGotowka is cash.
 	PlatnoscGotowka = "1"
-	// PlatnoscKarta is card payment.
+	// PlatnoscKarta is a payment card.
 	PlatnoscKarta = "2"
-	// PlatnoscPrzelew is bank transfer.
-	PlatnoscPrzelew = "3"
-	// PlatnoscCzek is cheque payment.
+	// PlatnoscBon is a voucher.
+	PlatnoscBon = "3"
+	// PlatnoscCzek is a check.
 	PlatnoscCzek = "4"
-	// PlatnoscBarter is barter exchange.
-	PlatnoscBarter = "5"
-	// PlatnoscInna is any other payment method.
-	PlatnoscInna = "6"
+	// PlatnoscKredyt is a credit.
+	PlatnoscKredyt = "5"
+	// PlatnoscPrzelew is a bank transfer.
+	PlatnoscPrzelew = "6"
+	// PlatnoscMobilna is a mobile payment.
+	PlatnoscMobilna = "7"
 )
 
-// Annotation flag values used in Adnotacje fields (P_16–P_23).
+// Effects of a correction in the VAT records (TypKorekty).
 const (
-	// Tak indicates "yes" for a boolean annotation flag.
+	// KorektaDataPierwotna takes effect on the date of the original invoice.
+	KorektaDataPierwotna = "1"
+	// KorektaDataKorekty takes effect on the date of the corrective invoice.
+	KorektaDataKorekty = "2"
+	// KorektaDataInna takes effect on another date, or on different dates for
+	// different lines.
+	KorektaDataInna = "3"
+)
+
+// Values of the fields that are either yes or no, such as P_16 to P_18A.
+// Fields that are present or missing, such as P_19 and P_19N, take only Tak.
+const (
+	// Tak means yes.
 	Tak = "1"
-	// Nie indicates "no" for a boolean annotation flag.
+	// Nie means no.
 	Nie = "2"
 )
 
-// -------------------------------------------------------------------------
-// Root element
-// -------------------------------------------------------------------------
+// Values of Podmiot2.JST.
+const (
+	JSTTak = 1 // The invoice concerns a subunit of a local government unit.
+	JSTNie = 2 // It does not.
+)
 
-// Faktura is the root element of an FA(3) e-invoice document.
-// It maps directly to the <Faktura> element in the KSeF XML schema.
+// Values of Podmiot2.GV.
+const (
+	GVTak = 1 // The invoice concerns a member of a VAT group.
+	GVNie = 2 // It does not.
+)
+
+// The structs below follow the order of the schema, which is the order of the
+// elements in the XML. Pointers and slices are elements that may be missing,
+// also because the schema offers a choice. TestTypes_MatchSchema compares every
+// field with the schema.
+
+// Faktura is the root element of an FA(3) document.
 type Faktura struct {
 	XMLName xml.Name `xml:"http://crd.gov.pl/wzor/2025/06/25/13775/ Faktura"`
 
-	// Naglowek contains document header metadata (form code, creation time).
+	// Naglowek has the form code and the time at which the document was created.
 	Naglowek Naglowek `xml:"Naglowek"`
-
-	// Podmiot1 identifies the seller (vendor / issuer of the invoice).
+	// Podmiot1 is the seller.
 	Podmiot1 Podmiot1 `xml:"Podmiot1"`
-
-	// Podmiot2 identifies the buyer. Optional for B2C anonymous invoices.
-	Podmiot2 *Podmiot2 `xml:"Podmiot2,omitempty"`
-
-	// Podmiot3 identifies an optional third party such as a factoring company,
-	// ordering party, or delivery recipient.
-	Podmiot3 *Podmiot3 `xml:"Podmiot3,omitempty"`
-
-	// Fa contains the core invoice data: type, dates, line items, and VAT summary.
+	// Podmiot2 is the buyer.
+	Podmiot2 Podmiot2 `xml:"Podmiot2"`
+	// Podmiot3 lists other parties, for example a factor or a recipient.
+	Podmiot3 []Podmiot3 `xml:"Podmiot3,omitempty"`
+	// PodmiotUpowazniony is a party authorized to issue the invoice, for example a
+	// bailiff or a tax representative.
+	PodmiotUpowazniony *PodmiotUpowazniony `xml:"PodmiotUpowazniony,omitempty"`
+	// Fa is the invoice itself.
 	Fa Fa `xml:"Fa"`
-
-	// Stopka holds optional footer information such as notes or registry entries.
+	// Stopka is the footer.
 	Stopka *Stopka `xml:"Stopka,omitempty"`
+	// Zalacznik is an attachment with additional data.
+	Zalacznik *Zalacznik `xml:"Zalacznik,omitempty"`
 }
 
-// -------------------------------------------------------------------------
-// Header
-// -------------------------------------------------------------------------
-
-// Naglowek contains invoice header metadata required by the FA(3) schema.
+// Naglowek is the document header.
 type Naglowek struct {
-	// KodFormularza identifies the form type and schema version.
-	// The element text must be "FA"; set KodSystemowy="FA (3)" and WersjaSchemy="1-0E".
 	KodFormularza KodFormularza `xml:"KodFormularza"`
-
-	// WariantFormularza is the schema variant number; must be 3 for FA(3).
+	// WariantFormularza is 3 for FA(3).
 	WariantFormularza uint8 `xml:"WariantFormularza"`
-
-	// DataWytworzeniaFa is the timestamp at which the invoice file was created,
-	// formatted as ISO 8601 datetime: YYYY-MM-DDTHH:MM:SS (local or with offset).
+	// DataWytworzeniaFa is when the document was created (xsd:dateTime).
 	DataWytworzeniaFa string `xml:"DataWytworzeniaFa"`
-
-	// SystemInfo optionally names the software system that generated the invoice
-	// (max 256 characters).
+	// SystemInfo names the software that created the document.
 	SystemInfo *string `xml:"SystemInfo,omitempty"`
 }
 
-// KodFormularza holds the form identifier along with its schema attributes.
+// KodFormularza is the form code with its fixed attributes.
 type KodFormularza struct {
-	// KodSystemowy is the system-level form code, e.g. "FA (3)".
-	KodSystemowy string `xml:"kodSystemowy,attr"`
-
-	// WersjaSchemy is the schema version string, e.g. "1-0E".
-	WersjaSchemy string `xml:"wersjaSchemy,attr"`
-
-	// Value is the element text content; must be "FA" for all FA(3) documents.
+	// Value is "FA".
 	Value string `xml:",chardata"`
+	// KodSystemowy is "FA (3)".
+	KodSystemowy string `xml:"kodSystemowy,attr"`
+	// WersjaSchemy is "1-0E".
+	WersjaSchemy string `xml:"wersjaSchemy,attr"`
 }
 
 // -------------------------------------------------------------------------
 // Parties
 // -------------------------------------------------------------------------
 
-// Podmiot1 identifies the seller (vendor) who issues the invoice.
+// Podmiot1 is the seller.
 type Podmiot1 struct {
-	// DaneIdentyfikacyjne contains the seller's NIP and name.
+	// PrefiksPodatnika is the EU VAT prefix of the seller for the cases of art. 97
+	// ust. 10 pkt 2 and 3 and art. 136 ust. 1 pkt 3.
+	PrefiksPodatnika    *string             `xml:"PrefiksPodatnika,omitempty"`
+	NrEORI              *string             `xml:"NrEORI,omitempty"`
 	DaneIdentyfikacyjne DaneIdentyfikacyjne `xml:"DaneIdentyfikacyjne"`
-
-	// Adres is the seller's registered office address.
-	Adres Adres `xml:"Adres"`
-
-	// DaneKontaktowe holds optional contact details (email, phone).
-	DaneKontaktowe *DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
-
-	// StatusInfoPodatnika is an optional field indicating the seller's VAT taxpayer
-	// status (e.g. "1" for active VAT taxpayer).
+	Adres               Adres               `xml:"Adres"`
+	// AdresKoresp is the address for correspondence.
+	AdresKoresp *Adres `xml:"AdresKoresp,omitempty"`
+	// DaneKontaktowe has at most 3 entries.
+	DaneKontaktowe []DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
+	// StatusInfoPodatnika is only set for a seller in liquidation (1),
+	// restructuring (2) or bankruptcy (3), or for an inherited enterprise (4).
 	StatusInfoPodatnika *string `xml:"StatusInfoPodatnika,omitempty"`
 }
 
-// Podmiot2 identifies the buyer (customer / recipient of the invoice).
+// Podmiot2 is the buyer.
 type Podmiot2 struct {
-	// DaneIdentyfikacyjne contains the buyer's identification data.
-	// NIP is used for domestic Polish buyers; foreign buyers use NrVatUE or NrId.
+	NrEORI              *string                     `xml:"NrEORI,omitempty"`
 	DaneIdentyfikacyjne DaneIdentyfikacyjnePodmiot2 `xml:"DaneIdentyfikacyjne"`
-
-	// Adres is the buyer's address (optional for anonymous B2C invoices).
-	Adres *Adres `xml:"Adres,omitempty"`
-
-	// AdresKoresp is the buyer's correspondence address (optional).
+	// Adres may only be missing in the cases of art. 106e ust. 5 pkt 3.
+	Adres       *Adres `xml:"Adres,omitempty"`
 	AdresKoresp *Adres `xml:"AdresKoresp,omitempty"`
-
-	// DaneKontaktowe holds optional contact details for the buyer.
-	DaneKontaktowe *DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
-
-	// JST indicates whether this invoice relates to a JST (local government) subunit.
-	// Use JSTNie (2) for regular invoices, JSTTak (1) for JST subunit invoices.
-	// This field is required by the FA(3) schema.
+	// DaneKontaktowe has at most 3 entries.
+	DaneKontaktowe []DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
+	// NrKlienta is the customer number the buyer uses in contracts or orders.
+	NrKlienta *string `xml:"NrKlienta,omitempty"`
+	// IDNabywcy links the data of a buyer on a corrective invoice.
+	IDNabywcy *string `xml:"IDNabywcy,omitempty"`
+	// JST tells whether the invoice concerns a subunit of a local government unit.
+	// With [JSTTak], a Podmiot3 with role 8 gives the subunit access to the invoice.
 	JST int `xml:"JST"`
-
-	// GV indicates whether the buyer is a VAT group member.
-	// Use GVNie (2) for regular invoices, GVTak (1) for VAT group member invoices.
-	// This field is required by the FA(3) schema.
+	// GV tells whether the invoice concerns a member of a VAT group. With [GVTak],
+	// a Podmiot3 with role 10 gives the member access to the invoice.
 	GV int `xml:"GV"`
 }
 
-// JST flag values for Podmiot2.JST.
-const (
-	JSTTak = 1 // Invoice relates to a JST (local government) subunit.
-	JSTNie = 2 // Invoice does not relate to a JST subunit (default for regular invoices).
-)
-
-// GV flag values for Podmiot2.GV.
-const (
-	GVTak = 1 // Buyer is a VAT group member.
-	GVNie = 2 // Buyer is not a VAT group member (default for regular invoices).
-)
-
-// Podmiot3 represents an optional third party connected to the transaction,
-// such as a factoring company (Faktor), ordering party, or delivery address holder.
+// Podmiot3 is another party connected with the invoice.
 type Podmiot3 struct {
-	// DaneIdentyfikacyjne identifies the third party by NIP and name.
-	DaneIdentyfikacyjne DaneIdentyfikacyjne `xml:"DaneIdentyfikacyjne"`
-
-	// Adres is the third party's address (optional).
-	Adres *Adres `xml:"Adres,omitempty"`
-
-	// DaneKontaktowe holds optional contact details.
-	DaneKontaktowe *DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
-
-	// Rola describes the role of the third party.
-	// Common values: "Faktor" (factoring company), "Odbiorca" (delivery recipient),
-	// "Zamawiajacy" (ordering party), "Inny" (other — describe in RolaInna).
-	Rola string `xml:"Rola"`
-
-	// RolaInna provides a free-text description when Rola is "Inny".
+	// IDNabywcy links the data of a buyer on a corrective invoice.
+	IDNabywcy           *string                     `xml:"IDNabywcy,omitempty"`
+	NrEORI              *string                     `xml:"NrEORI,omitempty"`
+	DaneIdentyfikacyjne DaneIdentyfikacyjnePodmiot3 `xml:"DaneIdentyfikacyjne"`
+	Adres               *Adres                      `xml:"Adres,omitempty"`
+	AdresKoresp         *Adres                      `xml:"AdresKoresp,omitempty"`
+	// DaneKontaktowe has at most 3 entries.
+	DaneKontaktowe []DaneKontaktowe `xml:"DaneKontaktowe,omitempty"`
+	// Rola is 1 factor, 2 recipient, 3 original entity, 4 additional buyer,
+	// 5 issuer, 6 payer, 7 or 8 local government unit as issuer or recipient, 9 or
+	// 10 VAT group member as issuer or recipient, 11 employee.
+	Rola *string `xml:"Rola,omitempty"`
+	// RolaInna is [Tak] for any other role, which OpisRoli describes.
 	RolaInna *string `xml:"RolaInna,omitempty"`
+	OpisRoli *string `xml:"OpisRoli,omitempty"`
+	// Udzial is the share of an additional buyer in percent.
+	Udzial    *string `xml:"Udzial,omitempty"`
+	NrKlienta *string `xml:"NrKlienta,omitempty"`
 }
 
-// DaneIdentyfikacyjne holds taxpayer identity data for Podmiot1 and Podmiot3,
-// where a Polish NIP is always present.
+// PodmiotUpowazniony is a party authorized to issue the invoice.
+type PodmiotUpowazniony struct {
+	NrEORI              *string             `xml:"NrEORI,omitempty"`
+	DaneIdentyfikacyjne DaneIdentyfikacyjne `xml:"DaneIdentyfikacyjne"`
+	Adres               Adres               `xml:"Adres"`
+	AdresKoresp         *Adres              `xml:"AdresKoresp,omitempty"`
+	// DaneKontaktowe has at most 3 entries.
+	DaneKontaktowe []DaneKontaktowePU `xml:"DaneKontaktowe,omitempty"`
+	// RolaPU is 1 enforcement authority, 2 bailiff, 3 tax representative.
+	RolaPU string `xml:"RolaPU"`
+}
+
+// DaneIdentyfikacyjne identifies a party that has a Polish NIP.
 type DaneIdentyfikacyjne struct {
-	// NIP is the Polish Tax Identification Number (Numer Identyfikacji Podatkowej),
-	// exactly 10 digits, no separators.
-	NIP string `xml:"NIP"`
-
-	// Nazwa is the full legal name of the entity (max 256 characters).
+	// NIP is the Polish tax number, 10 digits without separators.
+	NIP   string `xml:"NIP"`
 	Nazwa string `xml:"Nazwa"`
 }
 
-// DaneIdentyfikacyjnePodmiot2 holds buyer identity data, supporting multiple
-// identification schemes to accommodate domestic and foreign buyers.
-// Exactly one identification field (NIP, NrVatUE, NrId/KodUrzedowy, or BrakID)
-// must be populated.
+// DaneIdentyfikacyjnePodmiot2 identifies a buyer by exactly one of: NIP; KodUE
+// and NrVatUE; NrID with an optional KodKraju; BrakID.
 type DaneIdentyfikacyjnePodmiot2 struct {
-	// NIP is the Polish Tax Identification Number for domestic buyers.
+	// NIP is the Polish tax number.
 	NIP *string `xml:"NIP,omitempty"`
-
-	// NrVatUE is the EU VAT registration number (e.g. "DE123456789")
-	// for intra-community transactions.
+	// KodUE is the prefix of the EU VAT number, for example "DE".
+	KodUE *string `xml:"KodUE,omitempty"`
+	// NrVatUE is the EU VAT number without its prefix.
 	NrVatUE *string `xml:"NrVatUE,omitempty"`
-
-	// KodUrzedowy is the ISO 3166-1 alpha-2 country code used together with NrId
-	// to identify foreign entities that are not EU VAT-registered.
-	KodUrzedowy *string `xml:"KodUrzedowy,omitempty"`
-
-	// NrId is the foreign tax identification number used when KodUrzedowy is set.
-	NrId *string `xml:"NrId,omitempty"`
-
-	// BrakID indicates that the buyer has no tax identification number available
-	// (typically used for anonymous B2C sales). Set to "1" when applicable.
+	// KodKraju is the country that issued NrID.
+	KodKraju *string `xml:"KodKraju,omitempty"`
+	// NrID is any other tax number.
+	NrID *string `xml:"NrID,omitempty"`
+	// BrakID is [Tak] if the buyer has no tax number or it is not on the invoice.
 	BrakID *string `xml:"BrakID,omitempty"`
-
-	// Nazwa is the full legal name of the buyer (max 256 characters).
-	Nazwa string `xml:"Nazwa"`
+	// Nazwa may only be missing in the cases of art. 106e ust. 5 pkt 3.
+	Nazwa *string `xml:"Nazwa,omitempty"`
 }
 
-// -------------------------------------------------------------------------
-// Address types
-// -------------------------------------------------------------------------
+// DaneIdentyfikacyjnePodmiot3 identifies another party by exactly one of: NIP;
+// IDWew; KodUE and NrVatUE; NrID with an optional KodKraju; BrakID.
+type DaneIdentyfikacyjnePodmiot3 struct {
+	NIP *string `xml:"NIP,omitempty"`
+	// IDWew is an internal identifier: a NIP, a hyphen and 5 digits.
+	IDWew    *string `xml:"IDWew,omitempty"`
+	KodUE    *string `xml:"KodUE,omitempty"`
+	NrVatUE  *string `xml:"NrVatUE,omitempty"`
+	KodKraju *string `xml:"KodKraju,omitempty"`
+	NrID     *string `xml:"NrID,omitempty"`
+	BrakID   *string `xml:"BrakID,omitempty"`
+	Nazwa    *string `xml:"Nazwa,omitempty"`
+}
 
-// Adres represents a postal address. The FA(3) 2025/06/25 schema uses a flat
-// structure with free-form address lines instead of the earlier nested
-// AdresPL / AdresZagraniczny sub-elements.
+// Adres is a postal address.
 type Adres struct {
-	// KodKraju is the ISO 3166-1 alpha-2 country code (e.g. "PL", "DE").
+	// KodKraju is the ISO 3166-1 alpha-2 country code, for example "PL".
 	KodKraju string `xml:"KodKraju"`
-
-	// AdresL1 is the first address line (street, building number, etc.).
+	// AdresL1 is the first address line.
 	AdresL1 string `xml:"AdresL1"`
-
-	// AdresL2 is the optional second address line (city, postal code, etc.).
+	// AdresL2 is the second address line.
 	AdresL2 *string `xml:"AdresL2,omitempty"`
-
-	// GLN is the optional GS1 Global Location Number.
+	// GLN is the GS1 Global Location Number.
 	GLN *string `xml:"GLN,omitempty"`
 }
 
-// -------------------------------------------------------------------------
-// Contact and bank account
-// -------------------------------------------------------------------------
-
-// DaneKontaktowe holds optional contact information for an invoice party.
+// DaneKontaktowe has contact details.
 type DaneKontaktowe struct {
-	// Email is the contact email address.
-	Email *string `xml:"Email,omitempty"`
-
-	// Telefon is the contact telephone number (including country code, optional).
+	Email   *string `xml:"Email,omitempty"`
 	Telefon *string `xml:"Telefon,omitempty"`
 }
 
-// RachunekBankowy holds a single bank account entry used in payment terms.
-// In the FA(3) 2025/06/25 schema bank accounts moved from Podmiot1 into the
-// Platnosc (payment) section as RachunekBankowy elements.
-type RachunekBankowy struct {
-	// NrRB is the bank account number in IBAN format
-	// (e.g. "PL61109010140000071219812874").
-	NrRB string `xml:"NrRB"`
-
-	// SWIFT is the bank's BIC/SWIFT code (optional; required for foreign accounts).
-	SWIFT *string `xml:"SWIFT,omitempty"`
-
-	// RachunekWlasnyBanku indicates that the account belongs to the bank itself
-	// rather than to a factoring company. Omit when not applicable.
-	RachunekWlasnyBanku *string `xml:"RachunekWlasnyBanku,omitempty"`
-
-	// NazwaBanku is the name of the bank holding the account (optional).
-	NazwaBanku *string `xml:"NazwaBanku,omitempty"`
+// DaneKontaktowePU has contact details of a PodmiotUpowazniony.
+type DaneKontaktowePU struct {
+	EmailPU   *string `xml:"EmailPU,omitempty"`
+	TelefonPU *string `xml:"TelefonPU,omitempty"`
 }
 
 // -------------------------------------------------------------------------
-// Invoice data (Fa)
+// Invoice
 // -------------------------------------------------------------------------
 
-// Fa contains the core body of the invoice: identification, dates, type,
-// payment terms, line items, and the mandatory VAT summary.
-// Fields are ordered to match the XSD sequence for the FA(3) v1-0E schema.
+// Fa is the body of the invoice. Amounts are in the currency of the invoice,
+// except P_14_xW. On a corrective invoice P_13_x, P_14_x and P_15 are the
+// differences, all other fields describe the state after the correction.
 type Fa struct {
-	// KodWaluty is the ISO 4217 currency code for the invoice
-	// (e.g. "PLN", "EUR", "USD").
+	// KodWaluty is the ISO 4217 currency code.
 	KodWaluty string `xml:"KodWaluty"`
-
-	// P_1 is the invoice issue date in YYYY-MM-DD format (e.g. "2026-03-22").
+	// P_1 is the issue date (YYYY-MM-DD).
 	P_1 string `xml:"P_1"`
-
-	// P_1M is the place of invoice issue (optional free text, e.g. city name).
+	// P_1M is the place of issue.
 	P_1M *string `xml:"P_1M,omitempty"`
-
-	// P_2 is the unique invoice number assigned by the seller
-	// (e.g. "FV/2024/01/001"). Required.
+	// P_2 is the invoice number.
 	P_2 string `xml:"P_2"`
-
-	// WZ lists dispatch / delivery note numbers associated with this invoice
-	// (optional, multiple allowed).
+	// WZ lists the numbers of warehouse documents.
 	WZ []string `xml:"WZ,omitempty"`
-
-	// P_6 is the date of the taxable supply (dostawa / usługa) in YYYY-MM-DD
-	// format, when it differs from the issue date. Optional.
+	// P_6 is the date of supply, common to all lines, if it differs from P_1.
 	P_6 *string `xml:"P_6,omitempty"`
+	// OkresFa is the period of the invoice, instead of P_6.
+	OkresFa *OkresFa `xml:"OkresFa,omitempty"`
 
-	// VAT summary — net tax base per rate (P_13_x) and VAT amount per rate (P_14_x).
-	// Populate only the fields that correspond to rates present on line items.
-	// All amounts are decimal strings with up to two decimal places.
-	// Fields must appear in the order prescribed by the XSD sequence.
-
-	// P_13_1/P_14_1 — 23% standard rate.
+	// P_13_1 is the net value at 23% or 22%, P_14_1 the VAT, P_14_1W the VAT in PLN
+	// on an invoice in a foreign currency.
 	P_13_1  *string `xml:"P_13_1,omitempty"`
 	P_14_1  *string `xml:"P_14_1,omitempty"`
 	P_14_1W *string `xml:"P_14_1W,omitempty"`
-
-	// P_13_2/P_14_2 — 8% reduced rate.
+	// P_13_2 is the net value at 8% or 7%, P_14_2 the VAT, P_14_2W the VAT in PLN.
 	P_13_2  *string `xml:"P_13_2,omitempty"`
 	P_14_2  *string `xml:"P_14_2,omitempty"`
 	P_14_2W *string `xml:"P_14_2W,omitempty"`
-
-	// P_13_3/P_14_3 — 5% reduced rate.
+	// P_13_3 is the net value at 5%, P_14_3 the VAT, P_14_3W the VAT in PLN.
 	P_13_3  *string `xml:"P_13_3,omitempty"`
 	P_14_3  *string `xml:"P_14_3,omitempty"`
 	P_14_3W *string `xml:"P_14_3W,omitempty"`
-
-	// P_13_4/P_14_4 — taxi flat-rate (ryczałt taksówkowy).
+	// P_13_4 is the net value of taxi services at the flat rate, P_14_4 the VAT,
+	// P_14_4W the VAT in PLN.
 	P_13_4  *string `xml:"P_13_4,omitempty"`
 	P_14_4  *string `xml:"P_14_4,omitempty"`
 	P_14_4W *string `xml:"P_14_4W,omitempty"`
-
-	// P_13_5/P_14_5 — special procedure (art. 130a–137, chapter 6a).
+	// P_13_5 is the net value in the special procedure of chapter XII/6a (OSS),
+	// P_14_5 the foreign VAT.
 	P_13_5 *string `xml:"P_13_5,omitempty"`
 	P_14_5 *string `xml:"P_14_5,omitempty"`
-
-	// P_13_6_1 — 0% rate: domestic supplies (other than WDT/export).
+	// P_13_6_1 is the value at 0%, except P_13_6_2 and P_13_6_3.
 	P_13_6_1 *string `xml:"P_13_6_1,omitempty"`
-	// P_13_6_2 — 0% rate: intra-EU supply of goods (WDT).
+	// P_13_6_2 is the value of intra-Community supplies of goods (WDT) at 0%.
 	P_13_6_2 *string `xml:"P_13_6_2,omitempty"`
-	// P_13_6_3 — 0% rate: export of goods.
+	// P_13_6_3 is the value of exports at 0%.
 	P_13_6_3 *string `xml:"P_13_6_3,omitempty"`
-
-	// P_13_7 — net value of VAT-exempt supplies (zwolnione z VAT, art. 43/113).
+	// P_13_7 is the value of exempt supplies.
 	P_13_7 *string `xml:"P_13_7,omitempty"`
-	// P_13_8 — net value of supplies outside Poland territory (poza terytorium kraju).
+	// P_13_8 is the value of supplies outside Poland, except P_13_5 and P_13_9.
 	P_13_8 *string `xml:"P_13_8,omitempty"`
-	// P_13_9 — net value of intra-EU services (art. 100 ust. 1 pkt 4).
+	// P_13_9 is the value of services under art. 100 ust. 1 pkt 4.
 	P_13_9 *string `xml:"P_13_9,omitempty"`
-	// P_13_10 — net value of domestic reverse-charge supplies (art. 17 ust. 1 pkt 7/8).
+	// P_13_10 is the value of supplies under the domestic reverse charge.
 	P_13_10 *string `xml:"P_13_10,omitempty"`
-	// P_13_11 — net value of margin-scheme supplies (art. 119 / art. 120).
+	// P_13_11 is the value of supplies in the margin scheme.
 	P_13_11 *string `xml:"P_13_11,omitempty"`
 
-	// P_15 is the total gross amount of the invoice (required).
-	// For PLN invoices this equals the sum of net values plus VAT.
-	// For foreign-currency invoices this is the gross amount in that currency.
+	// P_15 is the total amount due.
 	P_15 string `xml:"P_15"`
+	// KursWalutyZ is the exchange rate of an advance payment invoice.
+	KursWalutyZ *string `xml:"KursWalutyZ,omitempty"`
 
-	// Adnotacje holds mandatory annotation flags required by the schema.
 	Adnotacje Adnotacje `xml:"Adnotacje"`
-
-	// RodzajFaktury is the invoice type. Use the Rodzaj* constants.
-	// Must appear after Adnotacje per the XSD sequence.
+	// RodzajFaktury is the invoice type, one of the Rodzaj constants.
 	RodzajFaktury string `xml:"RodzajFaktury"`
 
-	// PrzyczynaKorekty is a free-text description of why a corrective invoice
-	// is being issued. Required for KOR, KOR_ZAL, and KOR_ROZ types.
+	// PrzyczynaKorekty is the reason for the correction.
 	PrzyczynaKorekty *string `xml:"PrzyczynaKorekty,omitempty"`
-
-	// TypKorekty specifies the correction type for KOR invoices:
-	// "1" in-period, "2" out-of-period, "3" bad-debt relief.
+	// TypKorekty is one of the Korekta constants.
 	TypKorekty *string `xml:"TypKorekty,omitempty"`
+	// DaneFaKorygowanej identifies the corrected invoices.
+	DaneFaKorygowanej []DaneFaKorygowanej `xml:"DaneFaKorygowanej,omitempty"`
+	// OkresFaKorygowanej is the period of a rebate under art. 106j ust. 3.
+	OkresFaKorygowanej *string `xml:"OkresFaKorygowanej,omitempty"`
+	// NrFaKorygowany is the right number of the corrected invoice if the correction
+	// is about that number.
+	NrFaKorygowany *string `xml:"NrFaKorygowany,omitempty"`
+	// Podmiot1K has the seller as on the corrected invoice if the correction is
+	// about the seller.
+	Podmiot1K *Podmiot1K `xml:"Podmiot1K,omitempty"`
+	// Podmiot2K has the buyers as on the corrected invoice if the correction is
+	// about them.
+	Podmiot2K []Podmiot2K `xml:"Podmiot2K,omitempty"`
+	// P_15ZK is the amount before the correction of an advance payment or
+	// settlement invoice, KursWalutyZK the exchange rate before it.
+	P_15ZK       *string `xml:"P_15ZK,omitempty"`
+	KursWalutyZK *string `xml:"KursWalutyZK,omitempty"`
 
-	// DaneFaKorygowanej references the invoice being corrected.
-	// Required for corrective invoice types.
-	DaneFaKorygowanej *DaneFaKorygowanej `xml:"DaneFaKorygowanej,omitempty"`
-
-	// FaWiersz contains the invoice line items. At least one line item is required
-	// for standard VAT invoices.
-	FaWiersz []FaWiersz `xml:"FaWiersz"`
-
-	// Platnosc holds payment terms, method, due date, and bank account (optional).
+	// ZaliczkaCzesciowa lists the payments of an invoice for several advances.
+	ZaliczkaCzesciowa []ZaliczkaCzesciowa `xml:"ZaliczkaCzesciowa,omitempty"`
+	// FP is [Tak] for an invoice under art. 109 ust. 3d.
+	FP *string `xml:"FP,omitempty"`
+	// TP is [Tak] if seller and buyer are related.
+	TP *string `xml:"TP,omitempty"`
+	// DodatkowyOpis has data for which there is no other field.
+	DodatkowyOpis []KluczWartosc `xml:"DodatkowyOpis,omitempty"`
+	// FakturaZaliczkowa lists earlier advance payment invoices.
+	FakturaZaliczkowa []FakturaZaliczkowa `xml:"FakturaZaliczkowa,omitempty"`
+	// ZwrotAkcyzy is [Tak] if a farmer needs the invoice for an excise refund.
+	ZwrotAkcyzy *string `xml:"ZwrotAkcyzy,omitempty"`
+	// FaWiersz lists the invoice lines, at most 10000.
+	FaWiersz []FaWiersz `xml:"FaWiersz,omitempty"`
+	// Rozliczenie has additional charges and deductions.
+	Rozliczenie *Rozliczenie `xml:"Rozliczenie,omitempty"`
+	// Platnosc has the terms of payment.
 	Platnosc *Platnosc `xml:"Platnosc,omitempty"`
-
-	// Zamowienie holds order-reference data for advance invoices (ZAL type).
+	// WarunkiTransakcji has the terms of the transaction.
+	WarunkiTransakcji *WarunkiTransakcji `xml:"WarunkiTransakcji,omitempty"`
+	// Zamowienie is the order of an advance payment invoice.
 	Zamowienie *Zamowienie `xml:"Zamowienie,omitempty"`
 }
 
-// -------------------------------------------------------------------------
-// Line item
-// -------------------------------------------------------------------------
+// OkresFa is the period an invoice covers.
+type OkresFa struct {
+	P_6_Od string `xml:"P_6_Od"`
+	P_6_Do string `xml:"P_6_Do"`
+}
 
-// FaWiersz represents a single line item (position) on the invoice.
+// KluczWartosc is a key with a value, optionally about a single line.
+type KluczWartosc struct {
+	NrWiersza *uint32 `xml:"NrWiersza,omitempty"`
+	Klucz     string  `xml:"Klucz"`
+	Wartosc   string  `xml:"Wartosc"`
+}
+
+// ZaliczkaCzesciowa is one payment of an invoice for several advances.
+type ZaliczkaCzesciowa struct {
+	// P_6Z is the date of the payment.
+	P_6Z string `xml:"P_6Z"`
+	// P_15Z is its amount.
+	P_15Z string `xml:"P_15Z"`
+	// KursWalutyZW is the exchange rate.
+	KursWalutyZW *string `xml:"KursWalutyZW,omitempty"`
+}
+
+// FakturaZaliczkowa identifies an advance payment invoice, either by its KSeF
+// number or, if it was issued outside KSeF, by NrKSeFZN and NrFaZaliczkowej.
+type FakturaZaliczkowa struct {
+	NrKSeFZN            *string `xml:"NrKSeFZN,omitempty"`
+	NrFaZaliczkowej     *string `xml:"NrFaZaliczkowej,omitempty"`
+	NrKSeFFaZaliczkowej *string `xml:"NrKSeFFaZaliczkowej,omitempty"`
+}
+
+// FaWiersz is an invoice line.
 type FaWiersz struct {
-	// NrWierszaFa is the sequential 1-based line number.
+	// NrWierszaFa is the line number, starting with 1.
 	NrWierszaFa uint32 `xml:"NrWierszaFa"`
-
-	// UU_ID is an optional UUID identifying this specific line item
-	// (useful for referencing lines in corrective invoices).
+	// UU_ID is a unique identifier of the line.
 	UU_ID *string `xml:"UU_ID,omitempty"`
-
-	// P_6A is an optional delivery or service date specific to this line,
-	// in YYYY-MM-DD format, when it differs from the invoice-level P_2.
+	// P_6A is the date of supply if it differs between the lines.
 	P_6A *string `xml:"P_6A,omitempty"`
-
-	// P_7 is the name or description of the goods or services supplied
-	// (max 256 characters).
-	P_7 string `xml:"P_7"`
-
-	// P_8A is the unit of measurement (e.g. "szt" for pieces, "kg", "godz" for hours,
-	// "usł" for service). Optional when quantity is not applicable.
-	P_8A *string `xml:"P_8A,omitempty"`
-
-	// P_8B is the quantity of goods or services, as a decimal string.
-	P_8B *string `xml:"P_8B,omitempty"`
-
-	// P_9A is the unit net price (price per unit excluding VAT), decimal string.
-	// Required for net-based (netto) invoice calculation method.
-	P_9A *string `xml:"P_9A,omitempty"`
-
-	// P_9B is the unit gross price (price per unit including VAT), decimal string.
-	// Required for gross-based (brutto) invoice calculation method.
-	P_9B *string `xml:"P_9B,omitempty"`
-
-	// P_10 is the discount or markup amount applied to this line, decimal string.
-	// Positive value is a discount; the schema may use a dedicated sign convention.
-	P_10 *string `xml:"P_10,omitempty"`
-
-	// P_11 is the net value of this line item (quantity × unit net price, after
-	// discounts), decimal string. Required for net-based invoices.
-	P_11 *string `xml:"P_11,omitempty"`
-
-	// P_11A is the gross value of this line item (quantity × unit gross price),
-	// decimal string. Required for gross-based invoices.
-	P_11A *string `xml:"P_11A,omitempty"`
-
-	// P_11Vat is the VAT amount attributed to this line item, decimal string.
-	// Used in gross-based invoices where P_11A and P_11 are both present.
-	P_11Vat *string `xml:"P_11Vat,omitempty"`
-
-	// P_12 is the VAT rate applicable to this line. Use the Stawka* constants.
-	// For non-standard rates, provide the numeric string (e.g. "3").
-	P_12 string `xml:"P_12"`
-
-	// P_12_XII is the flat-rate percentage for agricultural flat-rate invoices
-	// (faktura RR), decimal string. Used only when P_12 is a flat-rate value.
-	P_12_XII *string `xml:"P_12_XII,omitempty"`
-
-	// P_12_Zal_Vat is the VAT rate applicable to the advance payment on this line,
-	// used on advance invoices (ZAL type).
-	P_12_Zal_Vat *string `xml:"P_12_Zal_Vat,omitempty"`
-
-	// GTU is the Goods and Services Classification code (optional).
-	// Values: "GTU_01" through "GTU_13" as defined by the Polish VAT Act Annex 15.
-	GTU *string `xml:"GTU,omitempty"`
-
-	// PKWiU is the Polish Classification of Products and Services code (optional).
+	// P_7 is the name of the goods or services.
+	P_7 *string `xml:"P_7,omitempty"`
+	// Indeks is the seller's own code of the goods or services.
+	Indeks *string `xml:"Indeks,omitempty"`
+	// GTIN is the Global Trade Item Number.
+	GTIN *string `xml:"GTIN,omitempty"`
+	// PKWiU, CN and PKOB are symbols of Polish and EU classifications.
 	PKWiU *string `xml:"PKWiU,omitempty"`
-
-	// CN is the Combined Nomenclature (CN/TARIC) customs tariff code (optional).
-	CN *string `xml:"CN,omitempty"`
-
-	// PKOB is the Polish Building Classification (PKOB) code (optional).
-	PKOB *string `xml:"PKOB,omitempty"`
-
-	// StanPrzed is the pre-correction value for this line, decimal string.
-	// Required on corrective invoice (KOR) line items to show the original value.
+	CN    *string `xml:"CN,omitempty"`
+	PKOB  *string `xml:"PKOB,omitempty"`
+	// P_8A is the unit of measurement.
+	P_8A *string `xml:"P_8A,omitempty"`
+	// P_8B is the quantity.
+	P_8B *string `xml:"P_8B,omitempty"`
+	// P_9A is the net unit price.
+	P_9A *string `xml:"P_9A,omitempty"`
+	// P_9B is the gross unit price (art. 106e ust. 7 and 8).
+	P_9B *string `xml:"P_9B,omitempty"`
+	// P_10 is the amount of discounts that the unit price does not include.
+	P_10 *string `xml:"P_10,omitempty"`
+	// P_11 is the net value of the line.
+	P_11 *string `xml:"P_11,omitempty"`
+	// P_11A is the gross value of the line (art. 106e ust. 7 and 8).
+	P_11A *string `xml:"P_11A,omitempty"`
+	// P_11Vat is the VAT on the line (art. 106e ust. 10).
+	P_11Vat *string `xml:"P_11Vat,omitempty"`
+	// P_12 is the VAT rate, one of the Stawka constants.
+	P_12 *string `xml:"P_12,omitempty"`
+	// P_12_XII is the foreign VAT rate in the special procedure of chapter XII/6a.
+	P_12_XII *string `xml:"P_12_XII,omitempty"`
+	// P_12_Zal_15 is [Tak] for goods and services listed in annex 15 of the VAT Act.
+	P_12_Zal_15 *string `xml:"P_12_Zal_15,omitempty"`
+	// KwotaAkcyzy is the excise duty in the price.
+	KwotaAkcyzy *string `xml:"KwotaAkcyzy,omitempty"`
+	// GTU is a code from "GTU_01" to "GTU_13".
+	GTU *string `xml:"GTU,omitempty"`
+	// Procedura is a code of a special procedure, for example "WSTO_EE".
+	Procedura *string `xml:"Procedura,omitempty"`
+	// KursWaluty is the exchange rate that was used to compute the VAT.
+	KursWaluty *string `xml:"KursWaluty,omitempty"`
+	// StanPrzed is [Tak] on the lines of a corrective invoice that show the state
+	// before the correction.
 	StanPrzed *string `xml:"StanPrzed,omitempty"`
 }
 
@@ -508,247 +479,402 @@ type FaWiersz struct {
 // Annotations
 // -------------------------------------------------------------------------
 
-// Adnotacje holds mandatory annotation flags that declare special VAT treatments
-// and procedures applicable to the invoice. All fields are required per the
-// FA(3) v1-0E schema. Use the Tak / Nie constants for P_16..P_18A and P_23.
+// Adnotacje has the annotations that the VAT Act requires. P_16, P_17, P_18,
+// P_18A and P_23 are [Tak] or [Nie].
 type Adnotacje struct {
-	// P_16 declares that cash-accounting method applies (art. 19a ust. 5 pkt 1 / art. 21 ust. 1).
-	// Use Tak ("1") or Nie ("2").
+	// P_16 is the cash method.
 	P_16 string `xml:"P_16"`
-
-	// P_17 declares that this is a self-billed invoice (samofakturowanie, art. 106d).
-	// Use Tak ("1") or Nie ("2").
+	// P_17 is self-billing.
 	P_17 string `xml:"P_17"`
-
-	// P_18 declares that the invoice is subject to a VAT margin scheme (art. 119 / 120).
-	// Use Tak ("1") or Nie ("2").
+	// P_18 is the reverse charge: the buyer accounts for the VAT.
 	P_18 string `xml:"P_18"`
-
-	// P_18A declares that the mandatory split-payment mechanism applies (art. 106e ust. 1 pkt 18a).
-	// Use Tak ("1") or Nie ("2").
-	P_18A string `xml:"P_18A"`
-
-	// Zwolnienie specifies VAT-exemption status. Required — always present.
-	// For regular taxable invoices set P_19N to Tak ("1").
-	Zwolnienie Zwolnienie `xml:"Zwolnienie"`
-
-	// NoweSrodkiTransportu specifies new-means-of-transport status. Required.
-	// For regular invoices set P_22N to Tak ("1").
+	// P_18A is the mandatory split payment.
+	P_18A                string               `xml:"P_18A"`
+	Zwolnienie           Zwolnienie           `xml:"Zwolnienie"`
 	NoweSrodkiTransportu NoweSrodkiTransportu `xml:"NoweSrodkiTransportu"`
-
-	// P_23 declares simplified triangular procedure (art. 135 ust. 1 pkt 4 lit. b/c).
-	// Use Tak ("1") or Nie ("2"). Required.
-	P_23 string `xml:"P_23"`
-
-	// PMarzy specifies VAT margin-scheme indicator. Required.
-	// For regular invoices set P_PMarzyN to Tak ("1").
+	// P_23 is the simplified procedure for triangular transactions.
+	P_23   string `xml:"P_23"`
 	PMarzy PMarzy `xml:"PMarzy"`
 }
 
-// Zwolnienie declares VAT-exemption status (art. 43/113 of the Polish VAT Act).
-// Exactly one variant must be set:
-//   - P_19N = "1" for invoices with no VAT exemption (regular taxable supplies).
-//   - P_19 = "1" together with one of P_19A / P_19B / P_19C for exempt supplies.
+// Zwolnienie tells whether the invoice has exempt supplies: either P_19 with
+// one of P_19A, P_19B and P_19C, or P_19N.
 type Zwolnienie struct {
-	// P_19N indicates no VAT exemption applies. Set to "1" for regular invoices.
-	P_19N *string `xml:"P_19N,omitempty"`
-
-	// P_19 indicates VAT exemption applies. Set to "1", then also set P_19A, P_19B, or P_19C.
+	// P_19 is [Tak] if there are exempt supplies.
 	P_19 *string `xml:"P_19,omitempty"`
-
-	// P_19A references Art. 113 of the VAT Act (subjective small-taxpayer exemption).
+	// P_19A is the provision of the VAT Act, or of an act issued under it.
 	P_19A *string `xml:"P_19A,omitempty"`
-
-	// P_19B references Art. 43(1) of the VAT Act (objective exemption).
+	// P_19B is the provision of directive 2006/112/EC.
 	P_19B *string `xml:"P_19B,omitempty"`
-
-	// P_19C references any other statutory VAT-exemption provision.
+	// P_19C is any other legal basis.
 	P_19C *string `xml:"P_19C,omitempty"`
+	// P_19N is [Tak] if there are no exempt supplies.
+	P_19N *string `xml:"P_19N,omitempty"`
 }
 
-// NoweSrodkiTransportu declares intra-EU supply of new means of transport status.
-// Exactly one variant must be set:
-//   - P_22N = "1" for invoices that do NOT involve new means of transport (regular).
-//   - P_22 = "1" (with P_42_5 and NowySrodekTransportu details) for transport invoices.
+// NoweSrodkiTransportu tells whether the invoice is about an intra-Community
+// supply of new means of transport: either P_22, P_42_5 and the means of
+// transport, or P_22N.
 type NoweSrodkiTransportu struct {
-	// P_22N indicates no intra-EU supply of new means of transport. Set to "1" for regular invoices.
-	P_22N *string `xml:"P_22N,omitempty"`
+	P_22 *string `xml:"P_22,omitempty"`
+	// P_42_5 tells whether the duty under art. 42 ust. 5 applies.
+	P_42_5               *string                `xml:"P_42_5,omitempty"`
+	NowySrodekTransportu []NowySrodekTransportu `xml:"NowySrodekTransportu,omitempty"`
+	P_22N                *string                `xml:"P_22N,omitempty"`
 }
 
-// PMarzy declares VAT margin-scheme status (art. 119 / art. 120 of the Polish VAT Act).
-// Exactly one variant must be set:
-//   - P_PMarzyN = "1" for invoices with no margin scheme (regular).
-//   - P_PMarzy = "1" together with one of P_PMarzy_2 / P_PMarzy_3_1 / P_PMarzy_3_2 / P_PMarzy_3_3 for margin-scheme invoices.
+// NowySrodekTransportu is a new vehicle (P_22B...), vessel (P_22C, P_22C1) or
+// aircraft (P_22D, P_22D1).
+type NowySrodekTransportu struct {
+	// P_22A is the date of its first use.
+	P_22A string `xml:"P_22A"`
+	// P_NrWierszaNST is the number of the invoice line.
+	P_NrWierszaNST uint32 `xml:"P_NrWierszaNST"`
+	// P_22BMK is the make, P_22BMD the model, P_22BK the color, P_22BNR the
+	// registration number, P_22BRP the year of production.
+	P_22BMK *string `xml:"P_22BMK,omitempty"`
+	P_22BMD *string `xml:"P_22BMD,omitempty"`
+	P_22BK  *string `xml:"P_22BK,omitempty"`
+	P_22BNR *string `xml:"P_22BNR,omitempty"`
+	P_22BRP *string `xml:"P_22BRP,omitempty"`
+	// P_22B is the mileage. At most one of P_22B1 (VIN), P_22B2 (body number),
+	// P_22B3 (chassis number) and P_22B4 (frame number) may be set.
+	P_22B  *string `xml:"P_22B,omitempty"`
+	P_22B1 *string `xml:"P_22B1,omitempty"`
+	P_22B2 *string `xml:"P_22B2,omitempty"`
+	P_22B3 *string `xml:"P_22B3,omitempty"`
+	P_22B4 *string `xml:"P_22B4,omitempty"`
+	// P_22BT is the type.
+	P_22BT *string `xml:"P_22BT,omitempty"`
+	// P_22C is the number of working hours of a vessel, P_22C1 its hull number.
+	P_22C  *string `xml:"P_22C,omitempty"`
+	P_22C1 *string `xml:"P_22C1,omitempty"`
+	// P_22D is the number of working hours of an aircraft, P_22D1 its serial number.
+	P_22D  *string `xml:"P_22D,omitempty"`
+	P_22D1 *string `xml:"P_22D1,omitempty"`
+}
+
+// PMarzy tells whether the invoice is in a margin scheme: either P_PMarzy with
+// one of the others, or P_PMarzyN.
 type PMarzy struct {
-	// P_PMarzyN indicates no margin scheme applies. Set to "1" for regular invoices.
-	P_PMarzyN *string `xml:"P_PMarzyN,omitempty"`
-
-	// P_PMarzy indicates a margin scheme applies. Set to "1", then also set one of the scheme variants.
 	P_PMarzy *string `xml:"P_PMarzy,omitempty"`
-
-	// P_PMarzy_2 indicates tourist-services margin scheme (art. 119).
+	// P_PMarzy_2 is for tourism services (art. 119).
 	P_PMarzy_2 *string `xml:"P_PMarzy_2,omitempty"`
-
-	// P_PMarzy_3_1 indicates used-goods margin scheme (art. 120).
+	// P_PMarzy_3_1 is for second-hand goods (art. 120).
 	P_PMarzy_3_1 *string `xml:"P_PMarzy_3_1,omitempty"`
-
-	// P_PMarzy_3_2 indicates works-of-art margin scheme (art. 120).
+	// P_PMarzy_3_2 is for works of art (art. 120).
 	P_PMarzy_3_2 *string `xml:"P_PMarzy_3_2,omitempty"`
-
-	// P_PMarzy_3_3 indicates collectibles-and-antiques margin scheme (art. 120).
+	// P_PMarzy_3_3 is for collectors' items and antiques (art. 120).
 	P_PMarzy_3_3 *string `xml:"P_PMarzy_3_3,omitempty"`
+	P_PMarzyN    *string `xml:"P_PMarzyN,omitempty"`
+}
+
+// -------------------------------------------------------------------------
+// Corrections
+// -------------------------------------------------------------------------
+
+// DaneFaKorygowanej identifies a corrected invoice: either by NrKSeF and
+// NrKSeFFaKorygowanej or, if it was issued outside KSeF, with NrKSeFN.
+type DaneFaKorygowanej struct {
+	// DataWystFaKorygowanej is its issue date.
+	DataWystFaKorygowanej string `xml:"DataWystFaKorygowanej"`
+	// NrFaKorygowanej is its number.
+	NrFaKorygowanej string `xml:"NrFaKorygowanej"`
+	// NrKSeF is [Tak] if NrKSeFFaKorygowanej has the KSeF number.
+	NrKSeF              *string `xml:"NrKSeF,omitempty"`
+	NrKSeFFaKorygowanej *string `xml:"NrKSeFFaKorygowanej,omitempty"`
+	// NrKSeFN is [Tak] if the invoice was issued outside KSeF.
+	NrKSeFN *string `xml:"NrKSeFN,omitempty"`
+}
+
+// Podmiot1K is the seller as on the corrected invoice.
+type Podmiot1K struct {
+	PrefiksPodatnika    *string             `xml:"PrefiksPodatnika,omitempty"`
+	DaneIdentyfikacyjne DaneIdentyfikacyjne `xml:"DaneIdentyfikacyjne"`
+	Adres               Adres               `xml:"Adres"`
+}
+
+// Podmiot2K is a buyer as on the corrected invoice.
+type Podmiot2K struct {
+	DaneIdentyfikacyjne DaneIdentyfikacyjnePodmiot2 `xml:"DaneIdentyfikacyjne"`
+	Adres               *Adres                      `xml:"Adres,omitempty"`
+	IDNabywcy           *string                     `xml:"IDNabywcy,omitempty"`
 }
 
 // -------------------------------------------------------------------------
 // Payment
 // -------------------------------------------------------------------------
 
-// Platnosc holds payment terms and method information for the invoice.
-// Field order matches the FA(3) 2025/06/25 XSD sequence.
+// Rozliczenie has amounts that are added to or deducted from P_15.
+type Rozliczenie struct {
+	// Obciazenia are charges, SumaObciazen their sum.
+	Obciazenia   []KwotaPowod `xml:"Obciazenia,omitempty"`
+	SumaObciazen *string      `xml:"SumaObciazen,omitempty"`
+	// Odliczenia are deductions, SumaOdliczen their sum.
+	Odliczenia   []KwotaPowod `xml:"Odliczenia,omitempty"`
+	SumaOdliczen *string      `xml:"SumaOdliczen,omitempty"`
+	// DoZaplaty is the amount to pay, DoRozliczenia an overpaid amount. At most one
+	// of them may be set.
+	DoZaplaty     *string `xml:"DoZaplaty,omitempty"`
+	DoRozliczenia *string `xml:"DoRozliczenia,omitempty"`
+}
+
+// KwotaPowod is an amount and the reason for it.
+type KwotaPowod struct {
+	Kwota string `xml:"Kwota"`
+	Powod string `xml:"Powod"`
+}
+
+// Platnosc has the terms of payment. An invoice that has been paid has either
+// Zaplacono and DataZaplaty, or ZnacznikZaplatyCzesciowej and the payments.
 type Platnosc struct {
-	// Zaplacono is "1" when the invoice has been fully paid at the time of
-	// issuance (cash invoice or advance fully settled). Mutually exclusive
-	// with ZnacznikZaplatyCzesciowej.
-	Zaplacono *string `xml:"Zaplacono,omitempty"`
-
-	// DataZaplaty is the date on which full payment was made (YYYY-MM-DD).
-	// Required when Zaplacono is set.
+	// Zaplacono is [Tak] if the invoice has been paid.
+	Zaplacono   *string `xml:"Zaplacono,omitempty"`
 	DataZaplaty *string `xml:"DataZaplaty,omitempty"`
-
-	// ZnacznikZaplatyCzesciowej is "1" (partial) or "2" (final instalment).
-	// Mutually exclusive with Zaplacono.
-	ZnacznikZaplatyCzesciowej *string `xml:"ZnacznikZaplatyCzesciowej,omitempty"`
-
-	// TerminPlatnosci is the payment due date (optional; repeat for instalment
-	// schedules).
+	// ZnacznikZaplatyCzesciowej is 1 if the invoice has been paid in part, 2 if it
+	// has been paid completely in several payments.
+	ZnacznikZaplatyCzesciowej *string            `xml:"ZnacznikZaplatyCzesciowej,omitempty"`
+	ZaplataCzesciowa          []ZaplataCzesciowa `xml:"ZaplataCzesciowa,omitempty"`
+	// TerminPlatnosci lists the due dates.
 	TerminPlatnosci []TerminPlatnosci `xml:"TerminPlatnosci,omitempty"`
-
-	// FormaPlatnosci is the payment method code. Use the Platnosc* constants.
+	// FormaPlatnosci is the payment method, one of the Platnosc constants.
 	FormaPlatnosci *string `xml:"FormaPlatnosci,omitempty"`
-
-	// RachunekBankowy lists the seller's bank accounts for this payment.
+	// PlatnoscInna is [Tak] for any other method, which OpisPlatnosci describes.
+	PlatnoscInna  *string `xml:"PlatnoscInna,omitempty"`
+	OpisPlatnosci *string `xml:"OpisPlatnosci,omitempty"`
+	// RachunekBankowy lists the bank accounts of the seller.
 	RachunekBankowy []RachunekBankowy `xml:"RachunekBankowy,omitempty"`
-
-	// RachunekBankowyFaktora lists the factoring company's bank accounts
-	// (optional, used when the invoice is factored).
+	// RachunekBankowyFaktora lists the bank accounts of the factor.
 	RachunekBankowyFaktora []RachunekBankowy `xml:"RachunekBankowyFaktora,omitempty"`
+	Skonto                 *Skonto           `xml:"Skonto,omitempty"`
+	// LinkDoPlatnosci is a link for paying online.
+	LinkDoPlatnosci *string `xml:"LinkDoPlatnosci,omitempty"`
+	// IPKSeF is the KSeF payment identifier.
+	IPKSeF *string `xml:"IPKSeF,omitempty"`
 }
 
-// TerminPlatnosci holds a single payment due date for the invoice.
+// ZaplataCzesciowa is a payment for a part of the invoice.
+type ZaplataCzesciowa struct {
+	KwotaZaplatyCzesciowej string  `xml:"KwotaZaplatyCzesciowej"`
+	DataZaplatyCzesciowej  string  `xml:"DataZaplatyCzesciowej"`
+	FormaPlatnosci         *string `xml:"FormaPlatnosci,omitempty"`
+	PlatnoscInna           *string `xml:"PlatnoscInna,omitempty"`
+	OpisPlatnosci          *string `xml:"OpisPlatnosci,omitempty"`
+}
+
+// TerminPlatnosci is a due date, or its description.
 type TerminPlatnosci struct {
-	// Termin is the payment due date in YYYY-MM-DD format.
-	Termin string `xml:"Termin"`
+	Termin     *string     `xml:"Termin,omitempty"`
+	TerminOpis *TerminOpis `xml:"TerminOpis,omitempty"`
+}
+
+// TerminOpis describes a due date, for example 14 days after delivery.
+type TerminOpis struct {
+	Ilosc               int    `xml:"Ilosc"`
+	Jednostka           string `xml:"Jednostka"`
+	ZdarzeniePoczatkowe string `xml:"ZdarzeniePoczatkowe"`
+}
+
+// RachunekBankowy is a bank account.
+type RachunekBankowy struct {
+	// NrRB is the complete account number, 10 to 34 characters.
+	NrRB  string  `xml:"NrRB"`
+	SWIFT *string `xml:"SWIFT,omitempty"`
+	// RachunekWlasnyBanku (1 to 3) marks an account that belongs to the bank itself.
+	RachunekWlasnyBanku *string `xml:"RachunekWlasnyBanku,omitempty"`
+	NazwaBanku          *string `xml:"NazwaBanku,omitempty"`
+	OpisRachunku        *string `xml:"OpisRachunku,omitempty"`
+}
+
+// Skonto is a discount for early payment.
+type Skonto struct {
+	WarunkiSkonta  string `xml:"WarunkiSkonta"`
+	WysokoscSkonta string `xml:"WysokoscSkonta"`
 }
 
 // -------------------------------------------------------------------------
-// Corrective invoice references
+// Terms of the transaction
 // -------------------------------------------------------------------------
 
-// DaneFaKorygowanej references the original invoice being corrected.
-// Required on KOR, KOR_ZAL, and KOR_ROZ invoices.
-type DaneFaKorygowanej struct {
-	// DataWystFaKorygowanej is the issue date of the original invoice (YYYY-MM-DD).
-	DataWystFaKorygowanej string `xml:"DataWystFaKorygowanej"`
+// WarunkiTransakcji has the terms of the transaction.
+type WarunkiTransakcji struct {
+	Umowy          []Umowa           `xml:"Umowy,omitempty"`
+	Zamowienia     []NumerZamowienia `xml:"Zamowienia,omitempty"`
+	NrPartiiTowaru []string          `xml:"NrPartiiTowaru,omitempty"`
+	// WarunkiDostawy are the terms of delivery (Incoterms).
+	WarunkiDostawy *string `xml:"WarunkiDostawy,omitempty"`
+	// KursUmowny and WalutaUmowna are an agreed exchange rate and its currency. They
+	// have nothing to do with the exchange rate for VAT.
+	KursUmowny   *string     `xml:"KursUmowny,omitempty"`
+	WalutaUmowna *string     `xml:"WalutaUmowna,omitempty"`
+	Transport    []Transport `xml:"Transport,omitempty"`
+	// PodmiotPosredniczacy is [Tak] for a supply by the intermediary of art. 22
+	// ust. 2d.
+	PodmiotPosredniczacy *string `xml:"PodmiotPosredniczacy,omitempty"`
+}
 
-	// NrFaKorygowanej is the invoice number of the original invoice.
-	NrFaKorygowanej string `xml:"NrFaKorygowanej"`
+// Umowa is the date and number of a contract.
+type Umowa struct {
+	DataUmowy *string `xml:"DataUmowy,omitempty"`
+	NrUmowy   *string `xml:"NrUmowy,omitempty"`
+}
 
-	// NrKSeF is the KSeF system reference number of the original invoice when it
-	// was previously issued through KSeF.
-	NrKSeF *string `xml:"NrKSeF,omitempty"`
+// NumerZamowienia is the date and number of an order.
+type NumerZamowienia struct {
+	DataZamowienia *string `xml:"DataZamowienia,omitempty"`
+	NrZamowienia   *string `xml:"NrZamowienia,omitempty"`
+}
 
-	// NrKSeFN is used instead of NrKSeF when the original invoice was not issued
-	// through KSeF (non-KSeF reference).
-	NrKSeFN *string `xml:"NrKSeFN,omitempty"`
+// Transport describes how goods are transported.
+type Transport struct {
+	// RodzajTransportu is 1 sea, 2 rail, 3 road, 4 air, 5 post, 7 fixed
+	// installations, 8 inland waterway.
+	RodzajTransportu *string `xml:"RodzajTransportu,omitempty"`
+	// TransportInny is [Tak] for any other kind, which OpisInnegoTransportu
+	// describes.
+	TransportInny        *string     `xml:"TransportInny,omitempty"`
+	OpisInnegoTransportu *string     `xml:"OpisInnegoTransportu,omitempty"`
+	Przewoznik           *Przewoznik `xml:"Przewoznik,omitempty"`
+	NrZleceniaTransportu *string     `xml:"NrZleceniaTransportu,omitempty"`
+	// OpisLadunku is the kind of cargo, 1 to 20.
+	OpisLadunku *string `xml:"OpisLadunku,omitempty"`
+	// LadunekInny is [Tak] for any other kind, which OpisInnegoLadunku describes.
+	LadunekInny            *string `xml:"LadunekInny,omitempty"`
+	OpisInnegoLadunku      *string `xml:"OpisInnegoLadunku,omitempty"`
+	JednostkaOpakowania    *string `xml:"JednostkaOpakowania,omitempty"`
+	DataGodzRozpTransportu *string `xml:"DataGodzRozpTransportu,omitempty"`
+	DataGodzZakTransportu  *string `xml:"DataGodzZakTransportu,omitempty"`
+	// WysylkaZ, WysylkaPrzez and WysylkaDo are where the transport starts, passes and
+	// ends.
+	WysylkaZ     *Adres  `xml:"WysylkaZ,omitempty"`
+	WysylkaPrzez []Adres `xml:"WysylkaPrzez,omitempty"`
+	WysylkaDo    *Adres  `xml:"WysylkaDo,omitempty"`
+}
+
+// Przewoznik is a carrier.
+type Przewoznik struct {
+	DaneIdentyfikacyjne DaneIdentyfikacyjnePodmiot2 `xml:"DaneIdentyfikacyjne"`
+	AdresPrzewoznika    Adres                       `xml:"AdresPrzewoznika"`
 }
 
 // -------------------------------------------------------------------------
-// Accounting period
+// Order of an advance payment invoice
 // -------------------------------------------------------------------------
 
-// OkresRozliczeniowy defines an accounting or billing period covered by the invoice.
-type OkresRozliczeniowy struct {
-	// OkresOd is the start date of the period (YYYY-MM-DD).
-	OkresOd string `xml:"OkresOd"`
-
-	// OkresDo is the end date of the period (YYYY-MM-DD).
-	OkresDo string `xml:"OkresDo"`
-}
-
-// -------------------------------------------------------------------------
-// Advance invoice order reference
-// -------------------------------------------------------------------------
-
-// Zamowienie contains the underlying purchase order details for advance
-// payment invoices (RodzajFaktury = ZAL). It shows what goods or services
-// the advance payment relates to.
+// Zamowienie is the order or contract of an advance payment invoice.
 type Zamowienie struct {
-	// ZamowienieWiersz lists the individual order lines the advance covers.
-	ZamowienieWiersz []ZamowienieWiersz `xml:"ZamowienieWiersz"`
-
-	// WartoscZamowienia is the total value of the order, decimal string.
-	WartoscZamowienia string `xml:"WartoscZamowienia"`
+	// WartoscZamowienia is the value including VAT.
+	WartoscZamowienia string             `xml:"WartoscZamowienia"`
+	ZamowienieWiersz  []ZamowienieWiersz `xml:"ZamowienieWiersz"`
 }
 
-// ZamowienieWiersz represents one line of the purchase order referenced by
-// an advance payment invoice.
+// ZamowienieWiersz is a line of the order. The fields have the same meaning as
+// in [FaWiersz].
 type ZamowienieWiersz struct {
-	// NrWierszaZamowienia is the sequential 1-based line number.
-	NrWierszaZamowienia uint32 `xml:"NrWierszaZamowienia"`
-
-	// UU_IDZ is an optional unique identifier for this order line.
-	UU_IDZ *string `xml:"UU_IDZ,omitempty"`
-
-	// P_7Z is the name or description of the ordered goods or services.
-	P_7Z string `xml:"P_7Z"`
-
-	// P_8AZ is the unit of measurement for this order line (optional).
-	P_8AZ *string `xml:"P_8AZ,omitempty"`
-
-	// P_8BZ is the ordered quantity, decimal string (optional).
-	P_8BZ *string `xml:"P_8BZ,omitempty"`
-
-	// P_9AZ is the unit net price for this order line, decimal string (optional).
-	P_9AZ *string `xml:"P_9AZ,omitempty"`
-
-	// P_11NetZ is the net value of this order line, decimal string (optional).
-	P_11NetZ *string `xml:"P_11NetZ,omitempty"`
-
-	// P_12Z is the applicable VAT rate for this order line. Use the Stawka* constants.
-	P_12Z string `xml:"P_12Z"`
+	NrWierszaZam uint32  `xml:"NrWierszaZam"`
+	UU_IDZ       *string `xml:"UU_IDZ,omitempty"`
+	P_7Z         *string `xml:"P_7Z,omitempty"`
+	IndeksZ      *string `xml:"IndeksZ,omitempty"`
+	GTINZ        *string `xml:"GTINZ,omitempty"`
+	PKWiUZ       *string `xml:"PKWiUZ,omitempty"`
+	CNZ          *string `xml:"CNZ,omitempty"`
+	PKOBZ        *string `xml:"PKOBZ,omitempty"`
+	P_8AZ        *string `xml:"P_8AZ,omitempty"`
+	P_8BZ        *string `xml:"P_8BZ,omitempty"`
+	P_9AZ        *string `xml:"P_9AZ,omitempty"`
+	P_11NettoZ   *string `xml:"P_11NettoZ,omitempty"`
+	P_11VatZ     *string `xml:"P_11VatZ,omitempty"`
+	P_12Z        *string `xml:"P_12Z,omitempty"`
+	P_12Z_XII    *string `xml:"P_12Z_XII,omitempty"`
+	P_12Z_Zal_15 *string `xml:"P_12Z_Zal_15,omitempty"`
+	GTUZ         *string `xml:"GTUZ,omitempty"`
+	ProceduraZ   *string `xml:"ProceduraZ,omitempty"`
+	KwotaAkcyzyZ *string `xml:"KwotaAkcyzyZ,omitempty"`
+	StanPrzedZ   *string `xml:"StanPrzedZ,omitempty"`
 }
 
 // -------------------------------------------------------------------------
-// Footer
+// Footer and attachment
 // -------------------------------------------------------------------------
 
-// Stopka holds optional footer data appended after the main invoice body.
+// Stopka is the footer of the invoice.
 type Stopka struct {
-	// Informacje holds optional free-text notes visible on the invoice.
-	Informacje *Informacje `xml:"Informacje,omitempty"`
-
-	// Rejestry holds optional accounting registry classification entries.
-	Rejestry *Rejestry `xml:"Rejestry,omitempty"`
+	// Informacje has at most 3 entries.
+	Informacje []Informacje `xml:"Informacje,omitempty"`
+	Rejestry   []Rejestry   `xml:"Rejestry,omitempty"`
 }
 
-// Informacje holds optional free-text annotations placed in the invoice footer.
+// Informacje is free text in the footer.
 type Informacje struct {
-	// StopkaFaktury is general footer text (max 3500 characters), such as
-	// payment instructions, legal notices, or contact details.
+	// StopkaFaktury has at most 3500 characters.
 	StopkaFaktury *string `xml:"StopkaFaktury,omitempty"`
 }
 
-// Rejestry holds a list of accounting register classification entries.
+// Rejestry has the numbers of a party in other registers.
 type Rejestry struct {
-	// Rejestr is the list of individual register entries.
-	Rejestr []Rejestr `xml:"Rejestr,omitempty"`
+	PelnaNazwa *string `xml:"PelnaNazwa,omitempty"`
+	KRS        *string `xml:"KRS,omitempty"`
+	REGON      *string `xml:"REGON,omitempty"`
+	BDO        *string `xml:"BDO,omitempty"`
 }
 
-// Rejestr represents a single accounting register entry attached to the invoice.
-type Rejestr struct {
-	// NazwaRejestru is the name of the accounting register or sub-ledger.
-	NazwaRejestru string `xml:"NazwaRejestru"`
+// Zalacznik is an attachment with additional data.
+type Zalacznik struct {
+	BlokDanych []BlokDanych `xml:"BlokDanych"`
+}
 
-	// InfoRejestr is optional additional information about this register entry.
-	InfoRejestr *string `xml:"InfoRejestr,omitempty"`
+// BlokDanych is a block of data in the attachment.
+type BlokDanych struct {
+	ZNaglowek *string    `xml:"ZNaglowek,omitempty"`
+	MetaDane  []MetaDane `xml:"MetaDane"`
+	Tekst     *Tekst     `xml:"Tekst,omitempty"`
+	Tabela    []Tabela   `xml:"Tabela,omitempty"`
+}
+
+// MetaDane is a key and a value that describe a [BlokDanych].
+type MetaDane struct {
+	ZKlucz   string `xml:"ZKlucz"`
+	ZWartosc string `xml:"ZWartosc"`
+}
+
+// Tekst has 1 to 10 paragraphs.
+type Tekst struct {
+	Akapit []string `xml:"Akapit"`
+}
+
+// Tabela is a table in the attachment.
+type Tabela struct {
+	TMetaDane []TMetaDane    `xml:"TMetaDane,omitempty"`
+	Opis      *string        `xml:"Opis,omitempty"`
+	TNaglowek NaglowekTabeli `xml:"TNaglowek"`
+	Wiersz    []WierszTabeli `xml:"Wiersz"`
+	Suma      *SumaTabeli    `xml:"Suma,omitempty"`
+}
+
+// TMetaDane is a key and a value that describe a [Tabela].
+type TMetaDane struct {
+	TKlucz   string `xml:"TKlucz"`
+	TWartosc string `xml:"TWartosc"`
+}
+
+// NaglowekTabeli is the header of a table with 1 to 20 columns.
+type NaglowekTabeli struct {
+	Kol []Kolumna `xml:"Kol"`
+}
+
+// Kolumna is a column of a table.
+type Kolumna struct {
+	NKom string `xml:"NKom"`
+	// Typ is the type of the values: date, datetime, dec, int, time or txt.
+	Typ string `xml:"Typ,attr"`
+}
+
+// WierszTabeli is a row of a table.
+type WierszTabeli struct {
+	WKom []string `xml:"WKom"`
+}
+
+// SumaTabeli is the summary row of a table.
+type SumaTabeli struct {
+	SKom []string `xml:"SKom"`
 }

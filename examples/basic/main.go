@@ -11,7 +11,7 @@
 //
 // Run:
 //
-//	KSEF_NIP=1234567890 KSEF_TOKEN=your-token go run examples/basic/main.go
+//	KSEF_NIP=9990000014 KSEF_TOKEN=your-token go run examples/basic/main.go
 package main
 
 import (
@@ -149,7 +149,8 @@ func main() {
 	// ── Step 5: Build a FA(3) invoice ────────────────────────────────────────
 	//
 	// Use the fluent InvoiceBuilder to construct a valid FA(3) VAT invoice.
-	// All monetary values are strings with up to two decimal places.
+	// Amounts are decimal strings; the builder computes VAT and the totals. If
+	// something is wrong, the error is a *fa3.ValidationError with all problems.
 
 	now := time.Now()
 	invoiceNumber := fmt.Sprintf("FV/%04d/%02d/%02d/%d",
@@ -161,10 +162,14 @@ func main() {
 			AdresL1:  "ul. Testowa 1",
 			AdresL2:  strptr("00-001 Warszawa"),
 		}).
-		SetBuyer("Kontrahent Sp. z o.o.", "9999999999", fa3.Adres{
-			KodKraju: "PL",
-			AdresL1:  "ul. Przykładowa 10",
-			AdresL2:  strptr("30-001 Kraków"),
+		SetBuyer(fa3.Buyer{
+			Name: "Kontrahent Sp. z o.o.",
+			NIP:  "9999999999",
+			Address: fa3.Adres{
+				KodKraju: "PL",
+				AdresL1:  "ul. Przykładowa 10",
+				AdresL2:  strptr("30-001 Kraków"),
+			},
 		}).
 		SetInvoiceNumber(invoiceNumber).
 		SetDates(now, now).

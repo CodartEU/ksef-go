@@ -3,12 +3,14 @@ package fa3
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,15 +38,15 @@ func checkSchema(t *testing.T, docs ...[]byte) {
 	}
 
 	dir := t.TempDir()
-	args := []string{"--nonet", "--noout", "--schema", schemaFile}
+	args := slices.Grow([]string{"--nonet", "--noout", "--schema", schemaFile}, len(docs))
 	for i, doc := range docs {
 		file := filepath.Join(dir, fmt.Sprintf("%d.xml", i))
-		if err := os.WriteFile(file, doc, 0o600); err != nil {
+		if err = os.WriteFile(file, doc, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		args = append(args, file)
 	}
-	cmd := exec.CommandContext(t.Context(), xmllint, args...)
+	cmd := exec.CommandContext(t.Context(), xmllint, args...) //nolint:gosec // a tool with files of the test
 	cmd.Env = append(os.Environ(), "XML_CATALOG_FILES="+catalog)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -73,7 +75,7 @@ func TestCheckSchema_RefusesInvalidXML(t *testing.T) {
 	if _, err := exec.LookPath("xmllint"); err != nil {
 		t.Skip("xmllint is not installed")
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$") //nolint:gosec // this test
 	cmd.Env = append(os.Environ(), "FA3_EXPECT_INVALID=1")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !bytes.Contains(out, []byte("Missing child element(s)")) {
@@ -94,6 +96,7 @@ type xsdNode struct {
 	Value    string    `xml:"value,attr"`
 	Min      string    `xml:"minOccurs,attr"`
 	Max      string    `xml:"maxOccurs,attr"`
+	Doc      string    `xml:"annotation>documentation"`
 	Children []xsdNode `xml:",any"`
 }
 
@@ -110,12 +113,12 @@ func (n *xsdNode) child(names ...string) *xsdNode {
 
 func readSchema(t *testing.T, file string) *xsdNode {
 	t.Helper()
-	data, err := os.ReadFile(file)
+	data, err := os.ReadFile(file) //nolint:gosec // in testdata
 	if err != nil {
 		t.Fatal(err)
 	}
 	var schema xsdNode
-	if err := xml.Unmarshal(data, &schema); err != nil {
+	if err := xml.Unmarshal(data, &schema); err != nil { //nolint:musttag // XMLName takes any element
 		t.Fatalf("%s: %v", file, err)
 	}
 	return &schema
@@ -140,29 +143,31 @@ func (s schemaTypes) members(t *testing.T, complexType *xsdNode) []member {
 	walk = func(n *xsdNode, optional bool) {
 		for i := range n.Children {
 			c := &n.Children[i]
-			optional := optional || c.Min == "0"
+			mayMiss := optional || c.Min == "0"
 			switch kind := c.XMLName.Local; kind {
 			case "annotation":
 			case "sequence", "choice":
 				if c.Max != "" && c.Max != "1" {
 					t.Fatalf("repeated %s is not supported", kind)
 				}
-				walk(c, optional || kind == "choice")
+				walk(c, mayMiss || kind == "choice")
 			case "complexContent", "simpleContent":
-				walk(c, optional)
+				walk(c, mayMiss)
 			case "extension":
 				if base := s[c.Base]; base != nil {
-					walk(base, optional)
+					walk(base, mayMiss)
 				} else {
 					out = append(out, member{name: ",chardata"})
 				}
-				walk(c, optional)
+				walk(c, mayMiss)
 			case "attribute":
 				out = append(out, member{name: c.Name, attr: true})
 			case "element":
-				m := member{name: c.Name, optional: optional, repeated: c.Max != "" && c.Max != "1"}
+				m := member{name: c.Name, optional: mayMiss, repeated: c.Max != "" && c.Max != "1"}
 				if m.complex = c.child("complexType"); m.complex == nil {
 					m.complex = s[c.Type]
+				} else if inner := s.members(t, m.complex); len(inner) == 1 && inner[0].name == ",chardata" {
+					m.complex = nil // only text
 				}
 				out = append(out, m)
 			default:
@@ -179,19 +184,17 @@ func (s schemaTypes) members(t *testing.T, complexType *xsdNode) []member {
 func (s schemaTypes) compare(t *testing.T, path string, typ reflect.Type, complexType *xsdNode) {
 	t.Helper()
 	want := s.members(t, complexType)
-	var fields []reflect.StructField
-	for i := range typ.NumField() {
-		if typ.Field(i).Name != "XMLName" {
-			fields = append(fields, typ.Field(i))
-		}
+	wantNames := make([]string, len(want))
+	for i, m := range want {
+		wantNames[i] = m.name
 	}
-
 	byName := map[string]reflect.StructField{}
-	var wantNames, gotNames []string
-	for _, m := range want {
-		wantNames = append(wantNames, m.name)
-	}
-	for _, f := range fields {
+	gotNames := make([]string, 0, len(want))
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		if f.Name == "XMLName" {
+			continue
+		}
 		tag := f.Tag.Get("xml")
 		name, _, _ := strings.Cut(tag, ",")
 		if tag == ",chardata" {
@@ -200,7 +203,7 @@ func (s schemaTypes) compare(t *testing.T, path string, typ reflect.Type, comple
 		gotNames = append(gotNames, name)
 		byName[name] = f
 	}
-	if !reflect.DeepEqual(wantNames, gotNames) {
+	if !slices.Equal(wantNames, gotNames) {
 		t.Errorf("%s (%s):\n  schema: %s\n  struct: %s", path, typ.Name(),
 			strings.Join(wantNames, " "), strings.Join(gotNames, " "))
 	}
@@ -257,27 +260,36 @@ func TestTypes_MatchSchema(t *testing.T) {
 // Reading generated XML
 // -------------------------------------------------------------------------
 
-// elements returns the text of all elements with the given name, in order.
-func elements(t *testing.T, doc []byte, name string) []string {
+// allElements returns the texts of the elements in doc by name, in order. The
+// text of an element with children is blank.
+func allElements(t *testing.T, doc []byte) map[string][]string {
 	t.Helper()
-	var out []string
+	out := map[string][]string{}
 	dec := xml.NewDecoder(bytes.NewReader(doc))
+	var text string
 	for {
 		token, err := dec.Token()
-		if err == io.EOF { //nolint:errorlint // Token returns io.EOF itself
+		if errors.Is(err, io.EOF) {
 			return out
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		if start, ok := token.(xml.StartElement); ok && start.Name.Local == name {
-			var text string
-			if err := dec.DecodeElement(&text, &start); err != nil {
-				t.Fatal(err)
-			}
-			out = append(out, text)
+		switch token := token.(type) {
+		case xml.StartElement:
+			text = ""
+		case xml.CharData:
+			text += string(token)
+		case xml.EndElement:
+			out[token.Name.Local] = append(out[token.Name.Local], text)
+			text = ""
 		}
 	}
+}
+
+func elements(t *testing.T, doc []byte, name string) []string {
+	t.Helper()
+	return allElements(t, doc)[name]
 }
 
 // wantElement checks the text of an element that occurs at most once. An empty
