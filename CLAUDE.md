@@ -14,7 +14,8 @@ This is NOT an application — it's a library consumed by other Go programs.
 
 ### Tech stack and constraints
 
-- **Language:** Go 1.26+ (use latest stable features including rangefunc if useful)
+- **Language:** Go 1.25.3 (`go.mod`) is the oldest supported version. CI tests it and the
+  latest 1.26 and 1.27; README, CONTRIBUTING.md and `ci.yml` must name the same versions
 - **Dependencies:** MINIMAL. Prefer stdlib over third-party packages.
   - `encoding/xml` for XML handling
   - `crypto/*` packages for AES, RSA, X509, XAdES
@@ -29,20 +30,22 @@ This is NOT an application — it's a library consumed by other Go programs.
 ### Architecture
 ksef-go/
 ├── pkg/ksef/            # Public API — what users import
-│   ├── client.go        # Main Client struct, NewClient()
+│   ├── client.go        # Client, NewClient(); the other packages take a *Client
+│   ├── request.go       # Client.Do: one request, typed errors
+│   ├── publickey.go     # Client.PublicKey: current keys of KSeF
 │   ├── options.go       # Functional options for client config
 │   ├── environment.go   # Environment enum (Test, Demo, Production)
 │   ├── errors.go        # Error types
-│   ├── auth/            # Authentication (token, XAdES, certificate)
+│   ├── auth/            # Authentication
+│   │   ├── login.go     # Steps that all kinds of login share, AuthResult
 │   │   ├── token.go     # Token-based auth
-│   │   ├── xades.go     # XAdES signature auth
-│   │   └── session.go   # Auth session management
+│   │   └── xades.go     # XAdES signature auth
 │   ├── session/         # KSeF session management
 │   │   ├── online.go    # Online sessions
-│   │   ├── batch.go     # Batch sessions
 │   │   └── types.go     # Session types
 │   ├── invoice/         # Invoice operations
 │   │   ├── submit.go    # Invoice submission
+│   │   ├── outcome.go   # OutcomeUnknownError, FindInvoice
 │   │   ├── status.go    # Status polling
 │   │   ├── query.go     # Invoice queries
 │   │   ├── download.go  # Invoice/UPO download
@@ -62,21 +65,21 @@ ksef-go/
 │       ├── rsa.go       # RSA-OAEP key wrapping
 │       └── xades.go     # XAdES signature generation
 ├── internal/            # Private implementation details
-│   ├── httpclient/      # HTTP client wrapper with retry logic
-│   │   ├── client.go
-│   │   └── retry.go
-│   └── xmlutil/         # XML helper utilities
-│       └── namespace.go
+│   ├── httpclient/      # HTTP client with retry logic; knows nothing about KSeF
+│   │   ├── client.go    # and does not import pkg/ksef
+│   │   └── retry.go     # Decides what is repeated
+│   └── kseftest/        # ksef.Client that talks to a local test server
+│       └── client.go
 ├── testdata/            # Test fixtures
 │   ├── ksef-openapi.json
 │   ├── fa3-schema.xsd
 │   ├── xsd/             # Schemas it imports, catalog.xml to find them offline
-│   ├── sample-invoice.xml
-│   └── ksef-test-public-key.pem
+│   └── sample-invoice-data.go
 ├── examples/            # Usage examples
+│   ├── module_test.go   # Compiles quick start and examples as a separate module
 │   ├── basic/           # Simple invoice submission
 │   │   └── main.go
-│   └── batch/           # Batch invoice processing
+│   └── batch/           # Several invoices in one session
 │       └── main.go
 ├── CLAUDE.md            # This file
 ├── README.md
@@ -100,6 +103,28 @@ ksef-go/
 - Use `t.Helper()` in test helper functions
 - Test files go next to the code they test: `submit.go` → `submit_test.go`
 
+### Public API
+
+- Other modules cannot import `internal/`: no internal type in an exported signature.
+  `TestSeparateModule_Compiles` in `examples` compiles the quick start of the README and
+  the examples like a user does
+- Other projects of ours use `fa3`, `crypto` and `Environment.BaseURL`. Do not change
+  their exported API without need
+- No option may send credentials to another host than those in `environment.go`. Tests
+  redirect requests with the transport of `WithHTTPClient`, see `internal/kseftest`
+
+### Repeating requests
+
+- An invoice must never be sent twice by accident. `httpclient` repeats every request
+  that surely did not reach KSeF or got a 429, but after other network errors, 408 and
+  5xx only GET requests and those with `ksef.Request.Repeatable`
+- Set `Repeatable` only if a second request does no harm, and write down why. Requests
+  that create something, such as opening a session, are not repeatable
+- `SubmitInvoice` returns an `OutcomeUnknownError` unless it is certain that KSeF does
+  not have the invoice. If in doubt, the outcome is unknown
+- Do not set `http.Request.GetBody` for other requests: `net/http` uses it to repeat them
+  on its own. Redirects are only followed for GET
+
 ### FA(3) invoices
 
 - `testdata/fa3-schema.xsd` is the authority. `types.go` has the names, order and
@@ -120,13 +145,14 @@ ksef-go/
   permission `SelfInvoicing` of the seller
 - The tests need `xmllint` (package `libxml2-utils`, part of macOS). Without it they are
   skipped locally, but fail in CI
-- `KSEF_INTEGRATION=true go test -run Integration ./pkg/ksef/fa3` needs no account: the
-  NIPs are made up and the certificates self-signed. It can only reach the test
-  environment
+- `KSEF_INTEGRATION=true go test -run Integration ./...` needs no account: the NIPs are
+  made up and the certificates self-signed. It can only reach the test environment. It
+  tests the client (`pkg/ksef`), the builder (`pkg/ksef/fa3`) and the quick start of the
+  README (`examples`)
 
 ### KSeF API details
 
-- **API version:** 2.0.0
+- **API version:** 2.2.1, see `info.description` in `testdata/ksef-openapi.json`
 - **Base URLs:**
   - TEST: `https://api-test.ksef.mf.gov.pl/v2`
   - DEMO: `https://api-demo.ksef.mf.gov.pl/v2`
@@ -135,8 +161,14 @@ ksef-go/
 - **Auth methods:** Token, XAdES certificate
 - **Encryption:** AES-256-CBC for invoice payload, RSA-OAEP for symmetric key wrapping
 - **Invoice schema:** FA(3) — XML format, XSD at `testdata/fa3-schema.xsd`
-- **Rate limits (production):** 100 req/s, 300 req/min, 1200 req/h (general)
-- **Rate limits (test):** 10x production values
+- **Rate limits:** per operation, `x-rate-limits` in the OpenAPI spec. `GET /rate-limits`
+  returns those that apply; the test environment had lower ones in December 2026
+- **Public keys:** one for tokens and one for symmetric keys, `Client.PublicKey`
+- **Sessions:** valid for 12 hours, but the access token only for 15 minutes (test
+  environment), and the SDK cannot renew it yet. Closing a session without invoices twice
+  is refused with the exception 21180, and so is an invoice for a closed session
+- **Paging:** `pageOffset` of the invoice query counts pages, not invoices
+- **Downloads:** accept JSON as well as XML, or KSeF answers errors with 406 and no reason
 
 ### What NOT to do
 

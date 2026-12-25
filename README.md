@@ -8,7 +8,7 @@
 
 `ksef-go` is an idiomatic Go library for Poland's National e-Invoicing System
 (Krajowy System e-Faktur) 2.0 API. It covers the complete invoice lifecycle
-without CGO and with minimal third-party dependencies.
+without CGO and without third-party dependencies.
 
 ## Features
 
@@ -26,15 +26,16 @@ without CGO and with minimal third-party dependencies.
 | UPO (official receipt) download | ✅ Implemented |
 | FA(3) invoice builder: invoices (VAT) and corrections (KOR), with exact totals and validation | ✅ Implemented |
 | FA(3) advance payment and settlement invoices, gross prices | 🔜 Planned |
-| Automatic retry with exponential backoff | ✅ Implemented |
+| Automatic retry that never sends an invoice twice | ✅ Implemented |
+| KSeF public keys from the API | ✅ Implemented |
 | Structured logging via `log/slog` | ✅ Implemented |
 | Integration tests against KSeF test env | ✅ Implemented |
 | Batch session support | 🔜 Planned |
-| Invoice refresh (token renewal) | 🔜 Planned |
+| Access token renewal | 🔜 Planned |
 
 ## Requirements
 
-- **Go 1.26+**
+- **Go 1.25.3 or newer.** CI tests 1.25.3 and the latest 1.26 and 1.27.
 - No CGO — compiles on all GOOS/GOARCH targets
 - No web frameworks or logging libraries
 
@@ -46,9 +47,17 @@ go get github.com/CodartEU/ksef-go
 
 ## Quick start
 
-The example below performs the full invoice round-trip against the KSeF test
-environment. See [examples/basic/](examples/basic/) and
-[examples/batch/](examples/batch/) for complete, runnable versions.
+This program sends an invoice to the KSeF test environment and saves its UPO, the
+official receipt, as `upo.xml`. You need no account: the test environment accepts
+made-up companies and self-signed certificates.
+
+```bash
+mkdir quickstart && cd quickstart
+go mod init example.com/quickstart
+go get github.com/CodartEU/ksef-go
+# save the program as main.go
+go run .
+```
 
 ```go
 package main
@@ -60,12 +69,10 @@ import (
     "crypto/sha256"
     "fmt"
     "log"
-    "net/http"
     "os"
     "time"
 
-    "github.com/CodartEU/ksef-go/internal/httpclient"
-    ksef "github.com/CodartEU/ksef-go/pkg/ksef"
+    "github.com/CodartEU/ksef-go/pkg/ksef"
     "github.com/CodartEU/ksef-go/pkg/ksef/auth"
     ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
     "github.com/CodartEU/ksef-go/pkg/ksef/fa3"
@@ -73,59 +80,79 @@ import (
     "github.com/CodartEU/ksef-go/pkg/ksef/session"
 )
 
+const nip = "9990000014" // made up, with a valid check digit
+
 func main() {
-    ctx := context.Background()
-
-    // 1. Wire up the HTTP client for the KSeF test environment.
-    hc := httpclient.New(
-        ksef.Test.BaseURL(),
-        &http.Client{Timeout: 30 * time.Second},
-        nil, // logger — pass slog.Default() to enable debug output
-        httpclient.DefaultRetryConfig,
-    )
-
-    // 2. Load the KSeF environment RSA public key (encrypt token/AES key).
-    pubKeyPEM, _ := os.ReadFile("testdata/ksef-test-public-key.pem")
-    pubKey, _ := ksefcrypto.LoadPublicKeyFromPEM(pubKeyPEM)
-
-    // 3. Authenticate with a KSeF API token.
-    authResult, err := auth.NewTokenAuthenticator(hc, pubKey).
-        Authenticate(ctx, "9990000014" /* NIP */, os.Getenv("KSEF_TOKEN"))
-    if err != nil {
+    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+    defer cancel()
+    if err := run(ctx); err != nil {
         log.Fatal(err)
     }
+}
 
-    // 4. Prepare per-session AES-256 encryption.
-    aesKey, _ := ksefcrypto.GenerateAESKey()
+func run(ctx context.Context) error {
+    client, err := ksef.NewClient(ksef.Test)
+    if err != nil {
+        return err
+    }
+
+    // 1. Log in with a certificate. Only the test environment accepts one that
+    // you signed yourself.
+    certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC(nip)
+    if err != nil {
+        return err
+    }
+    login, err := auth.NewXAdESAuthenticator(client).Authenticate(ctx, nip, certPEM, keyPEM)
+    if err != nil {
+        return err
+    }
+
+    // 2. Create a key for the session and encrypt it with the public key of KSeF.
+    publicKey, err := client.PublicKey(ctx, ksef.KeyUsageSymmetricKey)
+    if err != nil {
+        return err
+    }
+    aesKey, err := ksefcrypto.GenerateAESKey()
+    if err != nil {
+        return err
+    }
     iv := make([]byte, 16)
-    rand.Read(iv)
-    encKey, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, pubKey, aesKey, nil)
-
-    enc := session.EncryptionInfo{
-        SymmetricKey:          aesKey,
-        InitializationVector:  iv,
-        EncryptedSymmetricKey: encKey,
+    if _, err := rand.Read(iv); err != nil {
+        return err
     }
-
-    // 5. Open an online session.
-    sess, err := session.NewManager(hc).
-        OpenOnline(ctx, authResult.AccessToken, session.FormCodeFA3, enc)
+    encryptedKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, publicKey, aesKey, nil)
     if err != nil {
-        log.Fatal(err)
+        return err
     }
-    defer sess.Terminate(ctx) //nolint:errcheck
 
-    // 6. Build a FA(3) invoice.
+    // 3. Open a session.
+    sess, err := session.NewManager(client).OpenOnline(ctx, login.AccessToken, session.FormCodeFA3,
+        session.EncryptionInfo{
+            SymmetricKey:          aesKey,
+            InitializationVector:  iv,
+            EncryptedSymmetricKey: encryptedKey,
+        })
+    if err != nil {
+        return err
+    }
+    defer func() {
+        if _, err := sess.Terminate(ctx); err != nil {
+            log.Print(err)
+        }
+    }()
+
+    // 4. Build an invoice. KSeF refuses a second one with the same number.
+    now := time.Now()
     invoiceXML, err := fa3.NewInvoiceBuilder().
-        SetSeller("Moja Firma Sp. z o.o.", "9990000014", fa3.Adres{
+        SetSeller("Moja Firma Sp. z o.o.", nip, fa3.Adres{
             KodKraju: "PL", AdresL1: "ul. Testowa 1, 00-001 Warszawa",
         }).
         SetBuyer(fa3.Buyer{
             Name: "Nabywca S.A.", NIP: "9990000020",
             Address: fa3.Adres{KodKraju: "PL", AdresL1: "ul. Kupiecka 1, 30-001 Kraków"},
         }).
-        SetInvoiceNumber("FV/2026/001").
-        SetDates(time.Now(), time.Now()).
+        SetInvoiceNumber(now.Format("FV/2006/01/02/150405.000")).
+        SetDates(now, now).
         AddItem(fa3.LineItem{
             Description: "Usługa doradcza", Unit: "godz.",
             Quantity: "8", UnitNetPrice: "200.00",
@@ -133,27 +160,48 @@ func main() {
         }).
         BuildXML()
     if err != nil {
-        log.Fatal(err)
+        return err
     }
 
-    // 7. Submit the invoice — it is encrypted automatically with the session key.
-    invMgr := invoice.NewManager(hc)
-    result, err := invMgr.SubmitInvoice(ctx, sess, invoiceXML)
+    // 5. Send it, encrypted with the key of the session. If you get an
+    // *invoice.OutcomeUnknownError, look the invoice up before you send it again.
+    invoices := invoice.NewManager(client)
+    sent, err := invoices.SubmitInvoice(ctx, sess, invoiceXML)
     if err != nil {
-        log.Fatal(err)
+        return err
     }
 
-    // 8. Poll until KSeF assigns a permanent KSeF number.
-    status, err := invMgr.PollUntilProcessed(ctx, sess, result.ReferenceNumber, 3*time.Second)
+    // 6. Wait until KSeF has accepted or rejected it.
+    result, err := invoices.PollUntilProcessed(ctx, sess, sent.ReferenceNumber, time.Second)
     if err != nil {
-        log.Fatal(err)
+        return err
     }
-    if !status.Status.Code.IsAccepted() {
-        log.Fatalf("invoice rejected: %s", status.Status.Description)
+    if !result.Status.Code.IsAccepted() {
+        return fmt.Errorf("invoice rejected: %s %v", result.Status.Description, result.Status.Details)
     }
-    fmt.Printf("Accepted! KSeF number: %s\n", status.KSeFNumber)
+    fmt.Println("KSeF number:", result.KSeFNumber)
+
+    // 7. Download the UPO.
+    upo, err := invoices.DownloadUPO(ctx, sess, sent.ReferenceNumber)
+    if err != nil {
+        return err
+    }
+    return os.WriteFile("upo.xml", upo, 0o600)
 }
 ```
+
+[examples/basic/](examples/basic/) and [examples/batch/](examples/batch/) log in
+with a KSeF token instead:
+
+```go
+tokenKey, err := client.PublicKey(ctx, ksef.KeyUsageToken)
+// ...
+login, err := auth.NewTokenAuthenticator(client, tokenKey).Authenticate(ctx, nip, token)
+```
+
+KSeF has one public key for tokens and another one for the keys of sessions, and
+replaces them from time to time. `client.PublicKey` returns the one that is valid
+now.
 
 ## Certificate authentication (XAdES)
 
@@ -164,7 +212,7 @@ token:
 certPEM, _ := os.ReadFile("cert.pem")
 keyPEM, _ := os.ReadFile("key.pem")
 
-authResult, err := auth.NewXAdESAuthenticator(hc).
+login, err := auth.NewXAdESAuthenticator(client).
     Authenticate(ctx, "9990000014" /* NIP */, certPEM, keyPEM)
 ```
 
@@ -205,8 +253,8 @@ create a certificate with an EC P-256 or RSA-2048 key.
 | Option | Default | Description |
 | --- | --- | --- |
 | `ksef.WithHTTPClient(hc)` | 30 s timeout | Replace the underlying `*http.Client` |
-| `ksef.WithLogger(l)` | `slog.Default()` | Structured logger for debug output |
-| `ksef.WithRetryConfig(n, d)` | 3 retries, 500 ms base | Retry count and initial back-off delay |
+| `ksef.WithLogger(l)` | `slog.Default()` | Log method, path, status and duration of each request at debug level; `nil` disables it |
+| `ksef.WithRetryConfig(n, d)` | 3 retries, 500 ms base | Retry count and initial back-off delay, see [Repeated requests](#repeated-requests) |
 
 ```go
 client, err := ksef.NewClient(ksef.Production,
@@ -215,33 +263,79 @@ client, err := ksef.NewClient(ksef.Production,
 )
 ```
 
-## Environment variables reference
+A client only sends requests to the KSeF environment that it was created for. To
+test your program without KSeF, pass an `*http.Client` whose transport sends the
+requests to your own server, as in the
+[example of `WithHTTPClient`](https://pkg.go.dev/github.com/CodartEU/ksef-go/pkg/ksef#example-WithHTTPClient).
 
-The examples and integration tests read the following environment variables:
+`client.Do` sends requests for operations of the API that this SDK does not cover.
 
-**Basic example** (`examples/basic/`):
+## Repeated requests
 
-| Variable | Required | Description |
+A request is repeated with exponential backoff if it surely did not reach KSeF, and
+after HTTP 429 when the time in `Retry-After` is over. After any other network
+error and after HTTP 408 and 5xx, KSeF may have processed the request. Then it is
+only repeated if that does no harm:
+
+| Request | Repeated | Reason |
 | --- | --- | --- |
-| `KSEF_NIP` | Yes | 10-digit NIP registered in the KSeF environment |
-| `KSEF_TOKEN` | Yes | KSeF API token for token-based authentication |
-| `KSEF_PUBKEY_PATH` | No | Path to KSeF environment RSA public key PEM (defaults to `testdata/ksef-test-public-key.pem`) |
+| All `GET` requests and `QueryInvoices` | Yes | They change nothing |
+| Login (challenge, token or signature, redeem) | Yes | KSeF accepts a challenge and hands out the tokens only once, and refuses the second request |
+| `Terminate` | Yes | The session is closed either way |
+| `OpenOnline` | No | Every request opens another session |
+| `SubmitInvoice` | **No** | KSeF would take the invoice twice and refuse the second one as a duplicate |
 
-**Integration tests** (`pkg/ksef/integration_test.go`):
+Redirects are only followed for `GET` requests.
 
-| Variable | Required | Description |
-| --- | --- | --- |
-| `KSEF_INTEGRATION` | Yes | Must be set to `true` to enable integration tests |
-| `KSEF_TEST_NIP` | Yes | 10-digit NIP registered in the KSeF test environment |
-| `KSEF_TEST_TOKEN` | Yes* | KSeF API token for token-based authentication |
-| `KSEF_TEST_CERT_PATH` | Yes* | Path to PEM certificate for XAdES authentication |
-| `KSEF_TEST_KEY_PATH` | Yes* | Path to PEM private key for XAdES authentication |
+### Was the invoice sent?
 
-\* At least one credential set (`KSEF_TEST_TOKEN` or cert+key pair) must be provided.
+If KSeF may have taken an invoice, but did not confirm it, `SubmitInvoice` returns an
+`*invoice.OutcomeUnknownError` with the hash of the invoice. Look the invoice up
+before you send it again:
 
-The integration test of the invoice builder (`pkg/ksef/fa3/integration_test.go`)
-only needs `KSEF_INTEGRATION=true`. It makes up NIPs, signs its own certificates
-and sends an invoice of every supported kind to the test environment.
+```go
+var unknown *invoice.OutcomeUnknownError
+if errors.As(err, &unknown) {
+    // After this, KSeF does not take the invoice anymore if it is still on its way.
+    if _, err := sess.Terminate(ctx); err != nil {
+        return err // still unknown
+    }
+    status, err := invoices.FindInvoice(ctx, sess, unknown.InvoiceHash)
+    switch {
+    case errors.Is(err, invoice.ErrInvoiceNotFound):
+        // KSeF does not have it: send it in a new session.
+    case err != nil:
+        return err // still unknown
+    default:
+        // KSeF has it: continue with status.ReferenceNumber.
+    }
+}
+```
+
+After any other error of `SubmitInvoice`, KSeF does not have the invoice.
+
+If you cannot use the session anymore, for example because your program was
+restarted or the access token has expired, log in again, open a new session and
+search with `QueryInvoices` for the `InvoiceNumber`. Compare `InvoiceHashBase64` with
+the hash. This finds accepted invoices only, some seconds after KSeF has accepted
+them.
+
+## Running the examples and integration tests
+
+[examples/basic/](examples/basic/) and [examples/batch/](examples/batch/) read these
+environment variables:
+
+| Variable | Description |
+| --- | --- |
+| `KSEF_NIP` | 10-digit NIP of the company that the token belongs to |
+| `KSEF_TOKEN` | KSeF token of the test environment |
+
+The integration tests need no account, only `KSEF_INTEGRATION=true`. They make up
+NIPs, sign their own certificates and can only reach the test environment:
+
+```bash
+KSEF_INTEGRATION=true go test -run Integration ./...
+```
 
 ## Environments
 
@@ -251,17 +345,16 @@ and sends an invoice of every supported kind to the test environment.
 | `ksef.Demo` | `https://api-demo.ksef.mf.gov.pl/v2` | Acceptance testing |
 | `ksef.Production` | `https://api.ksef.mf.gov.pl/v2` | Live invoicing |
 
-Register a test account at the
-[KSeF test environment portal](https://ksef-test.mf.gov.pl) to obtain a test NIP
-and API token.
+The test environment needs no registration. Anyone can log in there as any company,
+so never send real data to it.
 
 ## Package overview
 
 ```text
-pkg/ksef/           Main entry point — NewClient, Environment, Option
+pkg/ksef/           Main entry point: Client, options, environments, public keys, errors
 pkg/ksef/auth/      Authentication: TokenAuthenticator, XAdESAuthenticator
-pkg/ksef/session/   Session management: Manager, OnlineSession
-pkg/ksef/invoice/   Invoice operations: submit, status, query, download
+pkg/ksef/session/   Online sessions: open, status, terminate
+pkg/ksef/invoice/   Invoice operations: submit, find, status, query, download
 pkg/ksef/fa3/       FA(3) invoice schema: builder with validation, types, marshal
 pkg/ksef/crypto/    Cryptography helpers: AES-256-CBC, RSA-OAEP, XAdES
 ```
@@ -452,43 +545,72 @@ if errors.As(err, &rateLimitErr) {
 
 | Error type | Trigger |
 | --- | --- |
-| `ksef.KSeFError` | Non-2xx KSeF API response with exception body |
-| `ksef.AuthenticationError` | 401 / 403 response |
-| `ksef.SessionError` | Session state violation |
-| `ksef.ValidationError` | Client-side or server-side validation failure |
-| `ksef.RateLimitError` | 429 Too Many Requests |
+| `ksef.KSeFError` | Any response that is not 2xx, except 429; has the exceptions that KSeF reports |
+| `ksef.AuthenticationError` | 401 / 403 response; wraps a `ksef.KSeFError` |
+| `ksef.RateLimitError` | 429 Too Many Requests, also after all retries |
+| `invoice.OutcomeUnknownError` | KSeF may have taken the invoice, see [Was the invoice sent?](#was-the-invoice-sent) |
+| `invoice.ErrInvoiceNotFound` | `FindInvoice` did not find the invoice; test with `errors.Is` |
 | `fa3.ValidationError` | The invoice builder refuses an invoice, see [Validation errors](#validation-errors) |
+
+An invoice that KSeF rejects is not an error: check `Status.Code.IsAccepted()` of the
+result of `PollUntilProcessed`.
 
 ## Rate limits
 
-| Environment | General | Per minute | Per hour |
-| --- | --- | --- | --- |
-| Production | 100 req/s | 300 req/min | 1200 req/h |
-| Test | 1000 req/s | 3000 req/min | 12000 req/h |
+KSeF limits each operation separately. These are the limits in the
+[API contract](testdata/ksef-openapi.json) (`x-rate-limits`) for the operations that
+the SDK uses:
 
-The HTTP client automatically retries `429` responses, honouring the
-`Retry-After` header when present.
+| Operation | Per second | Per minute | Per hour |
+| --- | --- | --- | --- |
+| Login and public keys, each request | 60 | – | – |
+| `OpenOnline`, `Terminate` | 100 | 300 | 1200 |
+| `SubmitInvoice` | 100 | 300 | 1800 |
+| `FindInvoice`, each page of 1000 invoices | 100 | 200 | 2000 |
+| `GetInvoiceStatus`, each poll of `PollUntilProcessed` | 300 | 1200 | 12000 |
+| `Status` of a session, `DownloadUPO` | 100 | 1200 | 12000 |
+| `DownloadInvoice` | 80 | 160 | 640 |
+| `QueryInvoices` | 80 | 160 | 200 |
+
+The limits that apply to you can be lower: in December 2026 the test environment
+allowed 10 invoices per second, 30 per minute and 180 per hour. Ask KSeF for them
+after the login:
+
+```go
+limits, err := client.Do(ctx, ksef.Request{
+    Method: http.MethodGet, Path: "/rate-limits", AccessToken: login.AccessToken,
+})
+```
+
+After HTTP 429 the client waits as long as `Retry-After` says, which can be minutes,
+and repeats the request. Limit the time with the context. When the retries are used
+up, you get a `ksef.RateLimitError`.
 
 ## FAQ
 
-**Q: Do I need a real company NIP to use this SDK?**
-No — the KSeF test environment accepts any 10-digit NIP with a valid check digit. Register a
-test account at [ksef-test.mf.gov.pl](https://ksef-test.mf.gov.pl) to get credentials.
+**Q: Do I need an account or a real company NIP to try this SDK?**
+No. The KSeF test environment accepts any 10-digit NIP with a valid check digit and
+certificates that you sign yourself, see [Quick start](#quick-start).
 
 **Q: Can I submit invoices without opening a session first?**
 No — the KSeF 2.0 API requires an open online (or batch) session before invoice
-submission. A session is created by `session.Manager.OpenOnline()` and must be
-terminated when done.
+submission. A session is created by `session.Manager.OpenOnline()`.
 
 **Q: What happens if I don't terminate a session?**
-KSeF automatically cancels sessions that are idle for longer than ~30 minutes
-(status 440 — Cancelled). Invoices submitted to a cancelled session are not
-accepted. Always call `sess.Terminate()` or use `defer`.
+KSeF closes it at `ValidUntil`, 12 hours after opening. Until then there is no UPO
+for the whole session. Always call `sess.Terminate()` or use `defer`; calling it
+twice is no error. A session that is closed without invoices gets the status 440
+(cancelled).
+
+**Q: How long can I use a session?**
+As long as its access token is valid: 15 minutes after the login in the test
+environment, see `AccessTokenValidUntil`. The SDK cannot renew it yet. Log in again
+and open a new session.
 
 **Q: When is the UPO available?**
 The individual invoice UPO is available immediately once the invoice reaches
 `invoice.StatusAccepted` (200). The session-level UPO is available once the
-session transitions to `session.StatusProcessedOK` (200), which happens
+session has the status `session.StatusProcessedOK` (200), which happens
 asynchronously after `Terminate()`.
 
 **Q: How do I query invoices I've received (as a buyer)?**
@@ -500,14 +622,13 @@ Yes, with RSA and EC keys. See
 [Certificate authentication (XAdES)](#certificate-authentication-xades).
 
 **Q: Is concurrent use safe?**
-The internal HTTP client (`httpclient.Client`) is safe for concurrent use.
-`session.OnlineSession` is **not** safe for concurrent use — submit invoices
-sequentially within a session.
+Yes. One `ksef.Client` can serve the whole program, and several goroutines can send
+invoices in the same session.
 
 ## Examples
 
 - [examples/basic/](examples/basic/) — full round-trip: auth → session → submit → poll → download → UPO
-- [examples/batch/](examples/batch/) — one session, multiple invoices, concurrent status polling
+- [examples/batch/](examples/batch/) — one session, multiple invoices, concurrent status polling, UPO of the session
 
 ## Contributing
 
