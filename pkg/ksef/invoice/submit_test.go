@@ -6,11 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/internal/kseftest"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 	"github.com/CodartEU/ksef-go/pkg/ksef/invoice"
 	"github.com/CodartEU/ksef-go/pkg/ksef/session"
@@ -21,7 +20,7 @@ const (
 	testInvoiceRef = "20250625-EE-319D7EE000-B67F415CDC-2C"
 )
 
-// testEnv sets up a mock HTTP server, an httpclient.Client pointing to it,
+// testEnv sets up a mock HTTP server, a client pointing to it,
 // and an open OnlineSession. The caller supplies optional per-test handlers;
 // nil means the endpoint is not expected to be called.
 //
@@ -69,22 +68,19 @@ func testEnv(t *testing.T, extraRoutes map[string]http.HandlerFunc) (*invoice.Ma
 		mux.HandleFunc(pattern, h)
 	}
 
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
 	enc := session.EncryptionInfo{
 		EncryptedSymmetricKey: make([]byte, 32), // placeholder for test
 		InitializationVector:  make([]byte, 16), // placeholder for test
 		SymmetricKey:          aesKey,
 	}
-	s, err := session.NewManager(hc).OpenOnline(context.Background(), "test-token", session.FormCodeFA3, enc)
+	s, err := session.NewManager(client).OpenOnline(context.Background(), "test-token", session.FormCodeFA3, enc)
 	if err != nil {
 		t.Fatalf("open test session: %v", err)
 	}
 
-	mgr := invoice.NewManager(hc)
+	mgr := invoice.NewManager(client)
 	return mgr, s
 }
 
@@ -219,22 +215,19 @@ func TestSubmitInvoice_MissingAESKey(t *testing.T) {
 		mux.HandleFunc(pattern, h)
 	}
 
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
 	// SymmetricKey intentionally not set.
 	enc := session.EncryptionInfo{
 		EncryptedSymmetricKey: make([]byte, 32),
 		InitializationVector:  make([]byte, 16),
 	}
-	s, err := session.NewManager(hc).OpenOnline(context.Background(), "test-token", session.FormCodeFA3, enc)
+	s, err := session.NewManager(client).OpenOnline(context.Background(), "test-token", session.FormCodeFA3, enc)
 	if err != nil {
 		t.Fatalf("open test session: %v", err)
 	}
 
-	mgr := invoice.NewManager(hc)
+	mgr := invoice.NewManager(client)
 	_, submitErr := mgr.SubmitInvoice(context.Background(), s, []byte(`<Faktura/>`))
 	if submitErr == nil {
 		t.Fatal("want error when AES key is missing, got nil")

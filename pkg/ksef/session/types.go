@@ -1,4 +1,5 @@
-// Package session provides KSeF session management for online and batch modes.
+// Package session opens and closes the online sessions of KSeF, in which invoices
+// are sent. Batch sessions are not supported.
 package session
 
 import "time"
@@ -9,7 +10,8 @@ type StatusCode int32
 const (
 	// StatusOpened indicates an interactive session has been opened.
 	StatusOpened StatusCode = 100
-	// StatusClosed indicates the interactive session has been closed.
+	// StatusClosed indicates the interactive session has been closed and KSeF
+	// is processing it.
 	StatusClosed StatusCode = 170
 	// StatusProcessedOK indicates the session was processed successfully
 	// and the UPO is available.
@@ -17,8 +19,8 @@ const (
 	// StatusDecryptionError indicates the server failed to decrypt the
 	// provided symmetric key.
 	StatusDecryptionError StatusCode = 415
-	// StatusCancelled indicates the session was cancelled — no invoices
-	// were submitted before the timeout expired.
+	// StatusCancelled indicates the session was closed, by the caller or
+	// because it expired, without any invoice.
 	StatusCancelled StatusCode = 440
 	// StatusValidationError indicates that no invoice in the session
 	// passed validation.
@@ -26,11 +28,12 @@ const (
 )
 
 // EncryptionInfo holds the pre-computed encryption parameters required
-// when opening a KSeF session. Use the crypto package to generate these
-// values from a random AES-256 key and the KSeF environment's RSA public key.
+// when opening a KSeF session. Use a new random key and initialization vector for
+// every session.
 type EncryptionInfo struct {
 	// EncryptedSymmetricKey is the 32-byte AES-256 key encrypted with
-	// RSA-OAEP (SHA-256), using the KSeF environment's public key.
+	// RSA-OAEP (SHA-256). Get the public key from [ksef.Client.PublicKey] with
+	// [ksef.KeyUsageSymmetricKey].
 	EncryptedSymmetricKey []byte
 	// InitializationVector is the 16-byte IV for AES-256-CBC encryption.
 	InitializationVector []byte
@@ -75,12 +78,13 @@ type SessionStatus struct {
 	DateCreated time.Time
 	// DateUpdated is when the session state was last updated.
 	DateUpdated time.Time
-	// ValidUntil is the session expiry time; nil once the session is closed.
+	// ValidUntil is when KSeF closes the session if the caller does not, 12
+	// hours after opening. Nil if KSeF does not report it.
 	ValidUntil *time.Time
 	// UPO holds the official confirmation download information. It is
 	// populated once the session reaches StatusProcessedOK.
 	UPO *UPO
-	// InvoiceCount is the total number of invoices submitted to the session.
+	// InvoiceCount is the number of invoices that KSeF took in the session.
 	InvoiceCount *int32
 	// SuccessfulInvoiceCount is the number of invoices that passed processing.
 	SuccessfulInvoiceCount *int32

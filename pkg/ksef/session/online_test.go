@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/internal/kseftest"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 )
 
 // ── shared fixtures ────────────────────────────────────────────────────────────
@@ -78,10 +79,8 @@ func makeStatusResp(code int32, desc string, upo *upoWire) []byte {
 // pointed at it. The server is closed when the test ends.
 func newManager(t *testing.T, handler http.Handler) *Manager {
 	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
-	return NewManager(hc)
+	client := kseftest.NewClient(t, handler)
+	return NewManager(client)
 }
 
 // ── OpenOnline tests ──────────────────────────────────────────────────────────
@@ -135,8 +134,8 @@ func TestOpenOnline_HappyPath(t *testing.T) {
 
 func TestOpenOnline_UnknownFormCode(t *testing.T) {
 	// No server needed — error is returned before any HTTP call.
-	hc := httpclient.New("http://unused", nil, nil, httpclient.RetryConfig{})
-	m := NewManager(hc)
+	client := kseftest.NewClient(t, http.NotFoundHandler())
+	m := NewManager(client)
 
 	_, err := m.OpenOnline(context.Background(), testAccessTok, "UNKNOWN(1)", sampleEncryption)
 	if err == nil {
@@ -193,11 +192,9 @@ func TestStatus_HappyPath(t *testing.T) {
 		}
 		writeJSON(w, http.StatusOK, makeStatusResp(100, "Sesja otwarta", nil))
 	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	status, err := s.Status(context.Background())
 	if err != nil {
 		t.Fatalf("Status: unexpected error: %v", err)
@@ -223,11 +220,9 @@ func TestStatus_WithUPO(t *testing.T) {
 	mux.HandleFunc("GET /sessions/{referenceNumber}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, makeStatusResp(200, "Sesja przetworzona", upo))
 	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	status, err := s.Status(context.Background())
 	if err != nil {
 		t.Fatalf("Status: unexpected error: %v", err)
@@ -254,11 +249,9 @@ func TestStatus_APIError(t *testing.T) {
 	mux.HandleFunc("GET /sessions/{referenceNumber}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, []byte(`{}`))
 	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	_, err := s.Status(context.Background())
 	if err == nil {
 		t.Fatal("expected error for unauthorized request, got nil")
@@ -287,11 +280,9 @@ func TestTerminate_HappyPath(t *testing.T) {
 		writeJSON(w, http.StatusOK, makeStatusResp(170, "Sesja zamknięta", nil))
 	})
 
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	summary, err := s.Terminate(context.Background())
 	if err != nil {
 		t.Fatalf("Terminate: unexpected error: %v", err)
@@ -310,11 +301,9 @@ func TestTerminate_CloseAPIError(t *testing.T) {
 		writeJSON(w, http.StatusUnauthorized, []byte(`{}`))
 	})
 
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	_, err := s.Terminate(context.Background())
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -334,11 +323,9 @@ func TestTerminate_StatusErrorAfterClose(t *testing.T) {
 		writeJSON(w, http.StatusInternalServerError, []byte(`{}`))
 	})
 
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
+	client := kseftest.NewClient(t, mux)
 
-	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, http: hc}
+	s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
 	_, err := s.Terminate(context.Background())
 	if err == nil {
 		t.Fatal("expected error from status call, got nil")
@@ -394,6 +381,60 @@ func TestFormCodeMapping(t *testing.T) {
 			}
 			if captured.FormCode.Value != tc.wantValue {
 				t.Errorf("Value = %q, want %q", captured.FormCode.Value, tc.wantValue)
+			}
+		})
+	}
+}
+
+// ── repeated requests ─────────────────────────────────────────────────────────
+
+// drop closes the connection without a response, as if it was lost after KSeF
+// got the request.
+func drop() { panic(http.ErrAbortHandler) }
+
+// TestOpenOnline_IsNotRepeated: KSeF could have opened a session already, and
+// nobody would close it.
+func TestOpenOnline_IsNotRepeated(t *testing.T) {
+	var opened atomic.Int32
+	m := NewManager(kseftest.NewClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		opened.Add(1)
+		drop()
+	}), ksef.WithRetryConfig(3, 0)))
+	if _, err := m.OpenOnline(t.Context(), testAccessTok, FormCodeFA3, sampleEncryption); err == nil {
+		t.Error("no error")
+	}
+	if opened.Load() != 1 {
+		t.Errorf("sent %d times, want 1", opened.Load())
+	}
+}
+
+// TestTerminate_AlreadyClosed: KSeF refuses to close a session without invoices
+// twice. This happens if the caller does that, or if the first response is lost.
+func TestTerminate_AlreadyClosed(t *testing.T) {
+	const alreadyClosed = `{"exception": {"exceptionDetailList": [{"exceptionCode": 21180,
+		"exceptionDescription": "Status sesji nie pozwala na wykonanie operacji."}]}}`
+	for name, firstLost := range map[string]bool{"closed before": false, "first response lost": true} {
+		t.Run(name, func(t *testing.T) {
+			var closed atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /sessions/online/{ref}/close", func(w http.ResponseWriter, _ *http.Request) {
+				if closed.Add(1) == 1 && firstLost {
+					drop()
+				}
+				writeJSON(w, http.StatusBadRequest, []byte(alreadyClosed))
+			})
+			mux.HandleFunc("GET /sessions/{ref}", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, http.StatusOK, makeStatusResp(int32(StatusCancelled), "Sesja anulowana", nil))
+			})
+			client := kseftest.NewClient(t, mux, ksef.WithRetryConfig(1, 0))
+			s := &OnlineSession{ReferenceNumber: testRefNum, accessToken: testAccessTok, client: client}
+
+			status, err := s.Terminate(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.Status.Code != StatusCancelled {
+				t.Errorf("status %d, want %d", status.Status.Code, StatusCancelled)
 			}
 		})
 	}

@@ -5,18 +5,15 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	mathrand "math/rand/v2"
 	"net/http"
 	"os"
-	"slices"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	"github.com/CodartEU/ksef-go/pkg/ksef/auth"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 	"github.com/CodartEU/ksef-go/pkg/ksef/invoice"
@@ -119,19 +116,24 @@ type sentInvoice struct {
 	name, reference string
 }
 
-func newTestClient() *httpclient.Client {
-	return httpclient.New("https://"+ksefTestHost+"/v2",
-		&http.Client{Timeout: time.Minute, Transport: testEnvironmentOnly{}}, nil, httpclient.DefaultRetryConfig)
+func newTestClient(t *testing.T) *ksef.Client {
+	t.Helper()
+	client, err := ksef.NewClient(ksef.Test,
+		ksef.WithHTTPClient(&http.Client{Timeout: time.Minute, Transport: testEnvironmentOnly{}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
 }
 
 // logIn returns an access token of a company with a self-signed certificate.
-func logIn(ctx context.Context, t *testing.T, hc *httpclient.Client, nip string) string {
+func logIn(ctx context.Context, t *testing.T, client *ksef.Client, nip string) string {
 	t.Helper()
 	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC(nip)
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := auth.NewXAdESAuthenticator(hc).Authenticate(ctx, nip, certPEM, keyPEM)
+	login, err := auth.NewXAdESAuthenticator(client).Authenticate(ctx, nip, certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,8 +142,12 @@ func logIn(ctx context.Context, t *testing.T, hc *httpclient.Client, nip string)
 
 func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
 	t.Helper()
-	hc, nip := newTestClient(), madeUpNIP()
-	accessToken := logIn(ctx, t, hc, nip)
+	client, nip := newTestClient(t), madeUpNIP()
+	accessToken := logIn(ctx, t, client, nip)
+	publicKey, err := client.PublicKey(ctx, ksef.KeyUsageSymmetricKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	aesKey, err := ksefcrypto.GenerateAESKey()
 	if err != nil {
@@ -149,11 +155,11 @@ func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
 	}
 	iv := make([]byte, 16)
 	_, _ = rand.Read(iv) // never fails
-	encryptedKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, symmetricKeyEncryptionKey(ctx, t, hc), aesKey, nil)
+	encryptedKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, publicKey, aesKey, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := session.NewManager(hc).OpenOnline(ctx, accessToken, session.FormCodeFA3, session.EncryptionInfo{
+	s, err := session.NewManager(client).OpenOnline(ctx, accessToken, session.FormCodeFA3, session.EncryptionInfo{
 		SymmetricKey: aesKey, InitializationVector: iv, EncryptedSymmetricKey: encryptedKey,
 	})
 	if err != nil {
@@ -167,7 +173,7 @@ func openTestSession(ctx context.Context, t *testing.T) *ksefSession {
 			t.Errorf("close session: %v", err)
 		}
 	})
-	return &ksefSession{nip: nip, session: s, invoices: invoice.NewManager(hc)}
+	return &ksefSession{nip: nip, session: s, invoices: invoice.NewManager(client)}
 }
 
 func (k *ksefSession) send(ctx context.Context, t *testing.T, name string, b *InvoiceBuilder) sentInvoice {
@@ -201,9 +207,9 @@ func (k *ksefSession) waitUntilAccepted(ctx context.Context, t *testing.T, s sen
 // waits until KSeF has processed that.
 func grantSelfBilling(ctx context.Context, t *testing.T, sellerNIP, buyerNIP string) {
 	t.Helper()
-	hc := newTestClient()
-	headers := map[string]string{"Authorization": "Bearer " + logIn(ctx, t, hc, sellerNIP)}
-	grant := struct {
+	client := newTestClient(t)
+	accessToken := logIn(ctx, t, client, sellerNIP)
+	grant, err := json.Marshal(struct {
 		SubjectIdentifier map[string]string `json:"subjectIdentifier"`
 		Permission        string            `json:"permission"`
 		Description       string            `json:"description"`
@@ -213,8 +219,13 @@ func grantSelfBilling(ctx context.Context, t *testing.T, sellerNIP, buyerNIP str
 		Permission:        "SelfInvoicing",
 		Description:       "Test samofakturowania",
 		SubjectDetails:    map[string]string{"fullName": testBuyer().Name},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	body, err := hc.Post(ctx, "/permissions/authorizations/grants", grant, headers)
+	body, err := client.Do(ctx, ksef.Request{
+		Method: http.MethodPost, Path: "/permissions/authorizations/grants", AccessToken: accessToken, Body: grant,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +237,11 @@ func grantSelfBilling(ctx context.Context, t *testing.T, sellerNIP, buyerNIP str
 	}
 
 	for {
-		body, err = hc.Get(ctx, "/permissions/operations/"+operation.ReferenceNumber, headers)
+		body, err = client.Do(ctx, ksef.Request{
+			Method:      http.MethodGet,
+			Path:        "/permissions/operations/" + operation.ReferenceNumber,
+			AccessToken: accessToken,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,43 +264,6 @@ func grantSelfBilling(ctx context.Context, t *testing.T, sellerNIP, buyerNIP str
 			t.Fatalf("grant SelfInvoicing: status %d %s", result.Status.Code, result.Status.Description)
 		}
 	}
-}
-
-// symmetricKeyEncryptionKey asks KSeF for its current public key.
-func symmetricKeyEncryptionKey(ctx context.Context, t *testing.T, hc *httpclient.Client) *rsa.PublicKey {
-	t.Helper()
-	body, err := hc.Get(ctx, "/security/public-key-certificates", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var certificates []struct {
-		Certificate string    `json:"certificate"`
-		ValidFrom   time.Time `json:"validFrom"`
-		ValidTo     time.Time `json:"validTo"`
-		Usage       []string  `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &certificates); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	for _, c := range certificates {
-		if !slices.Contains(c.Usage, "SymmetricKeyEncryption") || now.Before(c.ValidFrom) || now.After(c.ValidTo) {
-			continue
-		}
-		der, err := base64.StdEncoding.DecodeString(c.Certificate)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if key, ok := cert.PublicKey.(*rsa.PublicKey); ok {
-			return key
-		}
-	}
-	t.Fatal("KSeF has no RSA key for SymmetricKeyEncryption")
-	return nil
 }
 
 // madeUpNIP returns a random NIP that begins with 999, which makes it unlikely

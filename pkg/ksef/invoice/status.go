@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	"github.com/CodartEU/ksef-go/pkg/ksef/session"
 )
 
@@ -14,10 +16,11 @@ import (
 //
 // invoiceRef is the ReferenceNumber returned by [Manager.SubmitInvoice].
 func (m *Manager) GetInvoiceStatus(ctx context.Context, s *session.OnlineSession, invoiceRef string) (*InvoiceStatus, error) {
-	path := "/sessions/" + s.ReferenceNumber + "/invoices/" + invoiceRef
-	headers := map[string]string{"Authorization": "Bearer " + s.AccessToken()}
-
-	raw, err := m.http.Get(ctx, path, headers)
+	raw, err := m.client.Do(ctx, ksef.Request{
+		Method:      http.MethodGet,
+		Path:        "/sessions/" + s.ReferenceNumber + "/invoices/" + invoiceRef,
+		AccessToken: s.AccessToken(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invoice: status: %w", err)
 	}
@@ -80,6 +83,7 @@ type sessionInvoiceStatusResponse struct {
 	InvoiceNumber                string                `json:"invoiceNumber"`
 	KsefNumber                   string                `json:"ksefNumber"`
 	ReferenceNumber              string                `json:"referenceNumber"`
+	InvoiceHash                  string                `json:"invoiceHash"`
 	InvoicingDate                time.Time             `json:"invoicingDate"`
 	AcquisitionDate              *time.Time            `json:"acquisitionDate"`
 	UPODownloadURL               string                `json:"upoDownloadUrl"`
@@ -91,6 +95,7 @@ func (r *sessionInvoiceStatusResponse) toInvoiceStatus() *InvoiceStatus {
 	return &InvoiceStatus{
 		OrdinalNumber:           r.OrdinalNumber,
 		ReferenceNumber:         r.ReferenceNumber,
+		InvoiceHash:             r.InvoiceHash,
 		KSeFNumber:              r.KsefNumber,
 		InvoiceNumber:           r.InvoiceNumber,
 		InvoicingDate:           r.InvoicingDate,

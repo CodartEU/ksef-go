@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"time"
 
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	"github.com/CodartEU/ksef-go/pkg/ksef/session"
 )
 
@@ -113,9 +115,9 @@ type QueryDateRange struct {
 	From time.Time
 	// To is the end of the range (inclusive). If zero the API defaults to now.
 	To time.Time
-	// RestrictToPermanentStorageHwmDate caps the upper bound at
-	// PermanentStorageHwmDate from a prior query. Only applicable when
-	// DateType is [DateTypePermanentStorage].
+	// RestrictToPermanentStorageHwmDate makes KSeF leave out invoices after
+	// [QueryResult.PermanentStorageHwmDate], up to which the results are
+	// complete. Only applicable when DateType is [DateTypePermanentStorage].
 	RestrictToPermanentStorageHwmDate *bool
 }
 
@@ -169,10 +171,10 @@ type InvoiceQueryFilters struct {
 
 	// SortOrder controls the sort direction of results. Defaults to [SortAsc].
 	SortOrder SortOrder
-	// PageOffset is the zero-based index of the first result page. Use
+	// PageOffset is the index of the result page; the first page is 0. Use
 	// [QueryResult.NextPageOffset] for subsequent pages.
 	PageOffset int32
-	// PageSize is the number of results per page (1–250; server default 10
+	// PageSize is the number of results per page (10–250; server default 10
 	// when zero).
 	PageSize int32
 }
@@ -286,15 +288,16 @@ type InvoiceMetadata struct {
 // QueryResult holds the outcome of a [Manager.QueryInvoices] call.
 type QueryResult struct {
 	// HasMore indicates that additional result pages are available.
-	// Fetch the next page by setting PageOffset to [NextPageOffset].
+	// Fetch the next page by setting PageOffset to NextPageOffset.
 	HasMore bool
 	// IsTruncated indicates the result set was capped at 10,000 records.
 	// When true, narrow DateRange and reset PageOffset to retrieve all
 	// matching invoices without hitting the limit.
 	IsTruncated bool
-	// PermanentStorageHwmDate is the permanent-storage high-water-mark date.
-	// Use it as DateRange.To with [DateTypePermanentStorage] to perform
-	// incremental synchronisation without missing or duplicating records.
+	// PermanentStorageHwmDate is the permanent-storage high-water-mark date:
+	// KSeF guarantees that no further invoices will appear before it. For
+	// incremental synchronization, use it as DateRange.From of the next query.
+	// Nil unless the query used [DateTypePermanentStorage].
 	PermanentStorageHwmDate *time.Time
 	// Invoices is the page of invoice metadata returned by this query.
 	Invoices []InvoiceMetadata
@@ -307,16 +310,26 @@ type QueryResult struct {
 
 // QueryInvoices retrieves a page of invoice metadata matching filters.
 //
+// Of the session s it only uses the access token; the result does not depend on the
+// session. A new invoice appears some seconds after KSeF has accepted it.
+//
 // SubjectType and DateRange are required. Use [QueryResult.HasMore] and
 // [QueryResult.NextPageOffset] to iterate through all result pages. When
 // [QueryResult.IsTruncated] is true, narrow the DateRange and reset PageOffset
 // to avoid the 10,000-record server limit.
 func (m *Manager) QueryInvoices(ctx context.Context, s *session.OnlineSession, filters InvoiceQueryFilters) (*QueryResult, error) {
-	path := buildQueryPath(filters)
-	body := buildQueryBody(filters)
-	headers := map[string]string{"Authorization": "Bearer " + s.AccessToken()}
+	body, err := json.Marshal(buildQueryBody(filters))
+	if err != nil {
+		return nil, fmt.Errorf("invoice: query: encode request: %w", err)
+	}
 
-	raw, err := m.http.Post(ctx, path, body, headers)
+	raw, err := m.client.Do(ctx, ksef.Request{
+		Method:      http.MethodPost,
+		Path:        buildQueryPath(filters),
+		AccessToken: s.AccessToken(),
+		Body:        body,
+		Repeatable:  true, // changes nothing
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invoice: query: %w", err)
 	}

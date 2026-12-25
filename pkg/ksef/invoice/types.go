@@ -1,5 +1,5 @@
-// Package invoice provides invoice submission and status operations for KSeF
-// online sessions.
+// Package invoice sends invoices in KSeF online sessions, reports their status, and
+// queries and downloads invoices and their UPO.
 package invoice
 
 import "time"
@@ -82,6 +82,8 @@ type InvoiceStatus struct {
 	OrdinalNumber int32
 	// ReferenceNumber is the invoice reference number within the session.
 	ReferenceNumber string
+	// InvoiceHash is the SHA-256 of the invoice XML in Base64.
+	InvoiceHash string
 	// KSeFNumber is the permanent KSeF identifier assigned on acceptance. It is
 	// empty until the invoice reaches [StatusAccepted].
 	KSeFNumber string

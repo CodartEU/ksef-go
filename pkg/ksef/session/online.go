@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 )
 
 // Common form code identifiers for use with [Manager.OpenOnline].
@@ -30,23 +33,28 @@ var formCodeByName = map[string]formCodeDef{
 
 // Manager provides methods for opening KSeF online sessions.
 type Manager struct {
-	http *httpclient.Client
+	client *ksef.Client
 }
 
-// NewManager creates a Manager using the given internal HTTP client.
-func NewManager(hc *httpclient.Client) *Manager {
-	return &Manager{http: hc}
+// NewManager creates a Manager.
+func NewManager(client *ksef.Client) *Manager {
+	return &Manager{client: client}
 }
 
-// OnlineSession represents an open KSeF interactive session. All invoice
-// submissions within a session must be completed before calling Terminate.
+// OnlineSession represents a KSeF interactive session. All invoice submissions
+// within a session must be completed before calling Terminate.
 //
-// OnlineSession is not safe for concurrent use by multiple goroutines.
+// It only uses the access token that it was opened with. KSeF accepts this token
+// for a much shorter time than the session: until AuthResult.AccessTokenValidUntil
+// of package auth, 15 minutes after the login in the test environment.
+//
+// OnlineSession is safe for concurrent use by multiple goroutines as long as its
+// fields are not changed: several invoices can be sent at the same time.
 type OnlineSession struct {
 	// ReferenceNumber is the 36-character session identifier assigned by KSeF.
 	ReferenceNumber string
-	// ValidUntil is the timestamp after which KSeF will automatically expire
-	// the session if it has not been terminated by the caller.
+	// ValidUntil is when KSeF closes the session if the caller does not, 12
+	// hours after opening.
 	ValidUntil time.Time
 	// AESKey is the plaintext AES-256 key used to encrypt invoices within this
 	// session. It is set from EncryptionInfo.SymmetricKey when opening the session.
@@ -56,7 +64,7 @@ type OnlineSession struct {
 	IV []byte
 
 	accessToken string
-	http        *httpclient.Client
+	client      *ksef.Client
 }
 
 // AccessToken returns the JWT access token associated with this session.
@@ -70,25 +78,36 @@ func (s *OnlineSession) AccessToken() string { return s.accessToken }
 // formCode identifies the invoice schema; use the FormCode* constants declared
 // in this package (e.g. [FormCodeFA3] for standard Polish VAT invoices).
 //
-// enc must contain the pre-computed encryption parameters. Generate them with
-// the crypto package using a freshly generated random AES-256 key and the
-// KSeF environment's RSA public key.
+// enc must contain the pre-computed encryption parameters, see [EncryptionInfo].
+//
+// The request is not repeated if the connection breaks, because KSeF may have
+// opened a session already. It is harmless to call OpenOnline again: KSeF cancels
+// a session without invoices when it expires.
 func (m *Manager) OpenOnline(ctx context.Context, accessToken, formCode string, enc EncryptionInfo) (*OnlineSession, error) {
 	fc, ok := formCodeByName[formCode]
 	if !ok {
 		return nil, fmt.Errorf("session: open online: unknown form code %q", formCode)
 	}
 
-	body := openOnlineRequest{
+	body, err := json.Marshal(openOnlineRequest{
 		FormCode: fc,
 		Encryption: encryptionPayload{
 			EncryptedSymmetricKey: base64.StdEncoding.EncodeToString(enc.EncryptedSymmetricKey),
 			InitializationVector:  base64.StdEncoding.EncodeToString(enc.InitializationVector),
 		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("session: open online: encode request: %w", err)
 	}
 
-	headers := map[string]string{"Authorization": "Bearer " + accessToken}
-	raw, err := m.http.Post(ctx, "/sessions/online", body, headers)
+	// Not repeatable: every request opens a session, and nobody would close the
+	// one whose response was lost.
+	raw, err := m.client.Do(ctx, ksef.Request{
+		Method:      http.MethodPost,
+		Path:        "/sessions/online",
+		AccessToken: accessToken,
+		Body:        body,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("session: open online: %w", err)
 	}
@@ -104,7 +123,7 @@ func (m *Manager) OpenOnline(ctx context.Context, accessToken, formCode string, 
 		AESKey:          enc.SymmetricKey,
 		IV:              enc.InitializationVector,
 		accessToken:     accessToken,
-		http:            m.http,
+		client:          m.client,
 	}
 
 	if err := sess.WaitUntilActive(ctx); err != nil {
@@ -114,16 +133,22 @@ func (m *Manager) OpenOnline(ctx context.Context, accessToken, formCode string, 
 	return sess, nil
 }
 
-// Terminate closes the session and returns its state immediately after the
-// close request is accepted. The status will be [StatusClosed] (170) at this
-// point; KSeF processes the session asynchronously and transitions to
-// [StatusProcessedOK] (200) once done. Poll [OnlineSession.Status] until
-// you see StatusProcessedOK to retrieve the UPO.
+// Terminate closes the session and returns its state. If the session has invoices,
+// the status is usually [StatusClosed] (170) at this point: KSeF processes the
+// session asynchronously, and then the status becomes [StatusProcessedOK] (200) or
+// [StatusValidationError] (445). Poll [OnlineSession.Status] until it is no longer
+// StatusClosed to get the UPO. A session without invoices gets [StatusCancelled]
+// (440) at once.
+//
+// Terminating a session that is already closed is no error, so that it can be
+// deferred and called at the end as well.
 func (s *OnlineSession) Terminate(ctx context.Context) (*SessionStatus, error) {
-	headers := map[string]string{"Authorization": "Bearer " + s.accessToken}
-	path := "/sessions/online/" + s.ReferenceNumber + "/close"
-
-	if _, err := s.http.Post(ctx, path, nil, headers); err != nil {
+	if _, err := s.client.Do(ctx, ksef.Request{
+		Method:      http.MethodPost,
+		Path:        "/sessions/online/" + s.ReferenceNumber + "/close",
+		AccessToken: s.accessToken,
+		Repeatable:  true, // the session is closed either way
+	}); err != nil && !isAlreadyClosed(err) {
 		return nil, fmt.Errorf("session: terminate: %w", err)
 	}
 
@@ -134,13 +159,22 @@ func (s *OnlineSession) Terminate(ctx context.Context) (*SessionStatus, error) {
 	return status, nil
 }
 
+// isAlreadyClosed reports whether KSeF refuses to close a session because it is
+// not open anymore.
+func isAlreadyClosed(err error) bool {
+	const wrongSessionStatus = 21180
+	var ksefErr *ksef.KSeFError
+	return errors.As(err, &ksefErr) && slices.ContainsFunc(ksefErr.Exceptions, func(e ksef.ExceptionDetail) bool {
+		return e.ExceptionCode == wrongSessionStatus
+	})
+}
+
 // WaitUntilActive polls the session status endpoint with exponential backoff
 // until the session reaches [StatusOpened] (100), indicating it is ready to
 // accept invoice submissions. It returns an error if the session enters a
 // terminal error state or the 10-second deadline is exceeded.
 //
-// OpenOnline calls this automatically; callers should not need to call it
-// directly unless re-checking a session obtained from an external reference.
+// OpenOnline calls this automatically; callers should not need to call it.
 func (s *OnlineSession) WaitUntilActive(ctx context.Context) error {
 	const (
 		maxRetries   = 5
@@ -181,8 +215,11 @@ func (s *OnlineSession) WaitUntilActive(ctx context.Context) error {
 
 // Status fetches and returns the current state of the session.
 func (s *OnlineSession) Status(ctx context.Context) (*SessionStatus, error) {
-	headers := map[string]string{"Authorization": "Bearer " + s.accessToken}
-	raw, err := s.http.Get(ctx, "/sessions/"+s.ReferenceNumber, headers)
+	raw, err := s.client.Do(ctx, ksef.Request{
+		Method:      http.MethodGet,
+		Path:        "/sessions/" + s.ReferenceNumber,
+		AccessToken: s.accessToken,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("session: status: %w", err)
 	}

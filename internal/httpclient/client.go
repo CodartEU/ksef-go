@@ -1,246 +1,169 @@
+// Package httpclient sends HTTP requests, logs them and repeats those that are
+// safe to repeat. It knows nothing about KSeF.
 package httpclient
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
 	"time"
-
-	"github.com/CodartEU/ksef-go/pkg/ksef"
 )
 
-// Client wraps a *http.Client with retry logic, structured logging, and
-// automatic KSeF error parsing.
+// Client sends requests to one server. It is safe for concurrent use.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL string
+	// get follows redirects like the client of the caller, other never does.
+	get, other *http.Client
 	logger     *slog.Logger
 	retry      RetryConfig
 }
 
-// New creates a Client.
-//
-//   - baseURL is prepended to every path passed to Get/Post/Put/Delete.
-//   - hc is the underlying HTTP client; if nil, http.DefaultClient is used.
-//   - logger is used for debug-level request logs; if nil, logging is disabled.
-//   - retry controls retry behaviour.
+// New creates a Client. The paths of all requests are appended to baseURL. If
+// logger is nil, nothing is logged. hc is not changed.
 func New(baseURL string, hc *http.Client, logger *slog.Logger, retry RetryConfig) *Client {
-	if hc == nil {
-		hc = http.DefaultClient
+	other := *hc
+	other.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{baseURL: baseURL, get: hc, other: &other, logger: logger, retry: retry}
+}
+
+// Request is a request to the server of a [Client].
+type Request struct {
+	Method string
+	Path   string
+	Header http.Header
+	Body   []byte
+	// Repeatable says that it does no harm if the server gets the request more
+	// than once. GET requests are always repeatable.
+	Repeatable bool
+}
+
+// Response is an answer of the server, with any status.
+type Response struct {
+	Status int
+	Header http.Header
+	Body   []byte
+	// Earlier is what went wrong before the request was repeated, or nil.
+	Earlier error
+}
+
+// Error says that a request got no response.
+type Error struct {
+	// MaybeReceived is false if the server surely did not get the request.
+	MaybeReceived bool
+	Err           error
+}
+
+// Error implements the error interface.
+func (e *Error) Error() string { return e.Err.Error() }
+
+// Unwrap returns the cause.
+func (e *Error) Unwrap() error { return e.Err }
+
+// Do sends the request and repeats it if that is safe and may help. The error
+// contains an [*Error] if there is no response. If ctx ends before the request
+// can be repeated, Do returns an error and also the last response, if any.
+func (c *Client) Do(ctx context.Context, r Request) (*Response, error) {
+	r.Repeatable = r.Repeatable || r.Method == http.MethodGet
+	request, err := http.NewRequestWithContext(ctx, r.Method, c.baseURL+r.Path, http.NoBody)
+	if err != nil {
+		return nil, &Error{Err: err}
 	}
-	return &Client{
-		baseURL:    baseURL,
-		httpClient: hc,
-		logger:     logger,
-		retry:      retry,
+	for name, values := range r.Header {
+		request.Header[name] = values
 	}
-}
 
-// Get performs an HTTP GET to baseURL+path with the supplied extra headers.
-func (c *Client) Get(ctx context.Context, path string, headers map[string]string) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, path, nil, headers)
-}
-
-// Post performs an HTTP POST to baseURL+path, serialising body as JSON when it
-// is non-nil.
-func (c *Client) Post(ctx context.Context, path string, body any, headers map[string]string) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, path, body, headers)
-}
-
-// Put performs an HTTP PUT to baseURL+path, serialising body as JSON when it
-// is non-nil.
-func (c *Client) Put(ctx context.Context, path string, body any, headers map[string]string) ([]byte, error) {
-	return c.do(ctx, http.MethodPut, path, body, headers)
-}
-
-// Delete performs an HTTP DELETE to baseURL+path with the supplied extra
-// headers.
-func (c *Client) Delete(ctx context.Context, path string, headers map[string]string) ([]byte, error) {
-	return c.do(ctx, http.MethodDelete, path, nil, headers)
-}
-
-// PostRaw performs an HTTP POST to baseURL+path with a raw byte body and the
-// given Content-Type (e.g. "application/xml"). Unlike Post, the body is sent
-// verbatim without JSON encoding.
-func (c *Client) PostRaw(ctx context.Context, path, contentType string, body []byte, headers map[string]string) ([]byte, error) {
-	return c.execute(ctx, http.MethodPost, path, contentType, body, headers)
-}
-
-// do is the single entry-point that all method helpers delegate to. It
-// encodes the request body, executes the request with retry logic, logs each
-// attempt, and converts non-2xx responses into typed errors.
-func (c *Client) do(ctx context.Context, method, path string, body any, headers map[string]string) ([]byte, error) {
-	var rawBody []byte
-	if body != nil {
-		var err error
-		rawBody, err = json.Marshal(body)
-		if err != nil {
-			return nil, fmt.Errorf("httpclient: marshal request body: %w", err)
+	var earlier error
+	for attempt := 0; ; attempt++ {
+		response, err := c.send(request, r, attempt)
+		if response != nil {
+			response.Earlier = earlier
 		}
-	}
-	return c.execute(ctx, method, path, "application/json", rawBody, headers)
-}
-
-// execute performs an HTTP request with retry logic, logging, and error
-// parsing. rawBody is sent verbatim; contentType is only set when rawBody is
-// non-nil.
-func (c *Client) execute(ctx context.Context, method, path, contentType string, rawBody []byte, headers map[string]string) ([]byte, error) {
-	url := c.baseURL + path
-
-	var (
-		respBody []byte
-		lastErr  error
-	)
-
-	for attempt := 0; attempt <= c.retry.MaxRetries; attempt++ {
-		var bodyReader io.Reader
-		if rawBody != nil {
-			bodyReader = bytes.NewReader(rawBody)
+		if attempt >= c.retry.MaxRetries || ctx.Err() != nil || !mayRepeat(r, response, err) {
+			return response, err
 		}
-
-		req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
-		if err != nil {
-			return nil, fmt.Errorf("httpclient: build request: %w", err)
-		}
-
-		if rawBody != nil {
-			req.Header.Set("Content-Type", contentType)
-		}
-		req.Header.Set("Accept", "application/json")
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-
-		start := time.Now()
-		resp, err := c.httpClient.Do(req)
-		elapsed := time.Since(start)
-
-		if err != nil {
-			c.logRequest(ctx, method, path, 0, elapsed, attempt)
-			lastErr = fmt.Errorf("httpclient: %s %s: %w", method, path, err)
-			// Network errors: sleep exponential delay then retry if budget remains.
-			if attempt < c.retry.MaxRetries {
-				if serr := sleepContext(ctx, c.backoffDelay(attempt+1)); serr != nil {
-					return nil, fmt.Errorf("httpclient: retry cancelled: %w", serr)
-				}
+		if waitErr := sleepContext(ctx, c.retry.delay(attempt, response)); waitErr != nil {
+			if err != nil {
+				return nil, fmt.Errorf("%w; not repeated: %w", err, waitErr)
 			}
-			continue
+			return response, fmt.Errorf("not repeated: %w", waitErr)
 		}
-
-		respBody, err = io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, fmt.Errorf("httpclient: read response body: %w", err)
+		earlier = err
+		if response != nil {
+			earlier = fmt.Errorf("HTTP status %d", response.Status)
 		}
-
-		c.logRequest(ctx, method, path, resp.StatusCode, elapsed, attempt)
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return respBody, nil
-		}
-
-		// Map non-2xx response to a typed error.
-		apiErr := parseError(resp.StatusCode, resp, respBody)
-
-		if !shouldRetry(resp.StatusCode) || attempt == c.retry.MaxRetries {
-			return respBody, apiErr
-		}
-
-		// Determine sleep duration before the next attempt.
-		// 429: honour Retry-After header; 5xx: exponential back-off.
-		var delay time.Duration
-		if resp.StatusCode == http.StatusTooManyRequests {
-			delay = retryAfterDelay(resp, c.backoffDelay(attempt+1))
-		} else {
-			delay = c.backoffDelay(attempt + 1)
-		}
-
-		if serr := sleepContext(ctx, delay); serr != nil {
-			return nil, fmt.Errorf("httpclient: retry cancelled: %w", serr)
-		}
-
-		lastErr = apiErr
 	}
-
-	if lastErr != nil {
-		return respBody, lastErr
-	}
-	return respBody, nil
 }
 
-// backoffDelay returns the exponential back-off delay for the given attempt
-// number (1-based: attempt 1 → baseDelay, attempt 2 → 2×baseDelay, …).
-func (c *Client) backoffDelay(attempt int) time.Duration {
-	d := c.retry.BaseDelay
-	for i := 1; i < attempt; i++ {
-		d *= 2
+// send sends the request once.
+func (c *Client) send(request *http.Request, r Request, attempt int) (*Response, error) {
+	ctx := request.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, &Error{Err: err}
 	}
-	return d
+
+	// The request surely did not reach the server if the transport looked for a
+	// connection and never got one. A transport that does not report this may
+	// have sent it.
+	var wantsConn, hasConn atomic.Bool
+	request = request.Clone(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { wantsConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { hasConn.Store(true) },
+	}))
+	if r.Body != nil {
+		request.Body = io.NopCloser(bytes.NewReader(r.Body))
+		request.ContentLength = int64(len(r.Body))
+		// Without GetBody, net/http cannot send the body again on its own. It does
+		// that for example if a HTTP/2 server resets the stream with PROTOCOL_ERROR,
+		// even if the server has received everything.
+		if r.Repeatable {
+			request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(r.Body)), nil }
+		}
+	}
+
+	hc := c.other
+	if r.Method == http.MethodGet {
+		hc = c.get
+	}
+	start := time.Now()
+	resp, err := hc.Do(request) //nolint:gosec // baseURL has the host, the caller only the path
+	if err != nil {
+		c.log(ctx, r, 0, time.Since(start), attempt)
+		return nil, &Error{MaybeReceived: hasConn.Load() || !wantsConn.Load(), Err: err}
+	}
+	defer resp.Body.Close() //nolint:errcheck // nothing to do about it
+	body, err := io.ReadAll(resp.Body)
+	c.log(ctx, r, resp.StatusCode, time.Since(start), attempt)
+	if err != nil && isSuccess(resp.StatusCode) {
+		return nil, &Error{MaybeReceived: true, Err: fmt.Errorf("read response of %s %s: %w", r.Method, r.Path, err)}
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
 }
 
-// logRequest emits a debug-level log line, if a logger is configured.
-func (c *Client) logRequest(ctx context.Context, method, path string, status int, elapsed time.Duration, attempt int) {
+func isSuccess(status int) bool {
+	return status >= http.StatusOK && status < http.StatusMultipleChoices
+}
+
+// log emits a debug-level log line, if a logger is configured. Status 0 means
+// that there was no response.
+func (c *Client) log(ctx context.Context, r Request, status int, elapsed time.Duration, attempt int) {
 	if c.logger == nil {
 		return
 	}
-	args := []any{
-		slog.String("method", method),
-		slog.String("path", path),
+	attrs := []slog.Attr{
+		slog.String("method", r.Method),
+		slog.String("path", r.Path),
 		slog.Duration("duration", elapsed),
 	}
 	if status != 0 {
-		args = append(args, slog.Int("status", status))
+		attrs = append(attrs, slog.Int("status", status))
 	}
 	if attempt > 0 {
-		args = append(args, slog.Int("attempt", attempt+1))
+		attrs = append(attrs, slog.Int("attempt", attempt+1))
 	}
-	c.logger.DebugContext(ctx, "httpclient: request", args...)
-}
-
-// exceptionResponse mirrors the KSeF API's ExceptionResponse JSON shape.
-type exceptionResponse struct {
-	Exception *exceptionInfo `json:"exception"`
-}
-
-type exceptionInfo struct {
-	ExceptionDetailList []exceptionDetail `json:"exceptionDetailList"`
-	ReferenceNumber     string            `json:"referenceNumber"`
-}
-
-type exceptionDetail struct {
-	ExceptionCode        int32    `json:"exceptionCode"`
-	ExceptionDescription string   `json:"exceptionDescription"`
-	Details              []string `json:"details"`
-}
-
-// parseError converts a non-2xx response into the appropriate typed error.
-func parseError(status int, resp *http.Response, body []byte) error {
-	ksefErr := &ksef.KSeFError{HTTPStatus: status}
-
-	var env exceptionResponse
-	if json.Unmarshal(body, &env) == nil && env.Exception != nil {
-		ksefErr.ReferenceNumber = env.Exception.ReferenceNumber
-		for _, d := range env.Exception.ExceptionDetailList {
-			ksefErr.Exceptions = append(ksefErr.Exceptions, ksef.ExceptionDetail{
-				ExceptionCode:        d.ExceptionCode,
-				ExceptionDescription: d.ExceptionDescription,
-				Details:              d.Details,
-			})
-		}
-	}
-
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return &ksef.AuthenticationError{Cause: ksefErr}
-	case http.StatusTooManyRequests:
-		return &ksef.RateLimitError{
-			RetryAfter: retryAfterDelay(resp, 0),
-		}
-	default:
-		return ksefErr
-	}
+	c.logger.LogAttrs(ctx, slog.LevelDebug, "ksef: request", attrs...)
 }
