@@ -15,7 +15,7 @@ without CGO and with minimal third-party dependencies.
 | Feature | Status |
 | --- | --- |
 | Token authentication (KSeF API token) | ✅ Implemented |
-| XAdES certificate-based authentication | ✅ Implemented |
+| XAdES certificate-based authentication (RSA and EC keys) | ✅ Implemented |
 | AES-256-CBC invoice payload encryption | ✅ Implemented |
 | RSA-OAEP symmetric key wrapping | ✅ Implemented |
 | Online session open / terminate | ✅ Implemented |
@@ -152,6 +152,49 @@ func main() {
     fmt.Printf("Accepted! KSeF number: %s\n", status.KSeFNumber)
 }
 ```
+
+## Certificate authentication (XAdES)
+
+`auth.XAdESAuthenticator` logs in with an X.509 certificate instead of a KSeF
+token:
+
+```go
+certPEM, _ := os.ReadFile("cert.pem")
+keyPEM, _ := os.ReadFile("key.pem")
+
+authResult, err := auth.NewXAdESAuthenticator(hc).
+    Authenticate(ctx, "1234567890" /* NIP */, certPEM, keyPEM)
+```
+
+| Key | Signature algorithm |
+| --- | --- |
+| EC P-256 (recommended by KSeF), EC P-384 | ECDSA with SHA-256 |
+| RSA, at least 2048 bits | RSA PKCS#1 v1.5 with SHA-256 |
+
+The private key can be in PKCS#8 (`PRIVATE KEY`), PKCS#1 (`RSA PRIVATE KEY`) or
+SEC 1 (`EC PRIVATE KEY`) format. Decrypt a password-protected key first, for
+example with `openssl pkey -in key.pem -out decrypted.pem`.
+
+The two steps are also available separately in `pkg/ksef/crypto`:
+
+- `LoadCertificateAndKeyFromPEM` parses the certificate and key and checks that
+  they belong together and that KSeF accepts them. It does not check whether the
+  certificate has expired.
+- `SignXML` signs an `AuthTokenRequest` document. It takes any `crypto.Signer`,
+  so the key can also be in an HSM.
+
+Both wrap one of these errors if the key cannot be used; test for them with
+`errors.Is`:
+
+| Error | Reason |
+| --- | --- |
+| `crypto.ErrEncryptedPrivateKey` | The key is password-protected (`LoadCertificateAndKeyFromPEM` only) |
+| `crypto.ErrUnsupportedKey` | Key type, curve or size that is not in the table above |
+| `crypto.ErrKeyMismatch` | The key does not belong to the certificate |
+
+For the KSeF test environment, which accepts self-signed certificates,
+`crypto.GenerateTestCertificateEC(nip)` and `crypto.GenerateTestCertificate(nip)`
+create a certificate with an EC P-256 or RSA-2048 key.
 
 ## Configuration options
 
@@ -340,8 +383,8 @@ Use `invoice.Manager.QueryInvoices()` with `SubjectType: invoice.SubjectBuyer`.
 You can filter by date range, invoice type, amount, and more.
 
 **Q: Does this library support XAdES authentication?**
-Yes — use `auth.NewXAdESAuthenticator(hc)` and call `Authenticate(ctx, nip, certPEM, keyPEM)`.
-Both PKCS#1 and PKCS#8 private key formats are accepted.
+Yes, with RSA and EC keys. See
+[Certificate authentication (XAdES)](#certificate-authentication-xades).
 
 **Q: Is concurrent use safe?**
 The internal HTTP client (`httpclient.Client`) is safe for concurrent use.
