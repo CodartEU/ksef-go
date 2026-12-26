@@ -252,28 +252,36 @@ func TestDecryptAESCBC_TruncatedCiphertext(t *testing.T) {
 	}
 }
 
-func TestDecryptAESCBC_WrongKey(t *testing.T) {
-	key, _ := GenerateAESKey()
-	wrongKey, _ := GenerateAESKey()
-	ct, _ := EncryptAESCBC([]byte("secret invoice"), key)
-
-	_, err := DecryptAESCBC(ct, wrongKey)
-	if err == nil {
-		t.Error("expected error when decrypting with wrong key")
+// checkNotDecrypted checks the result of decrypting with a wrong key or after
+// tampering. AES-CBC does not notice either: about once in 256 times, the garbage
+// happens to end with valid padding, and there is no error.
+func checkNotDecrypted(t *testing.T, plaintext []byte, err error, original []byte) {
+	t.Helper()
+	if err == nil && bytes.Equal(plaintext, original) {
+		t.Error("got the original plaintext, want an error or garbage")
 	}
 }
 
-func TestDecryptAESCBC_TamperedCiphertext(t *testing.T) {
+func TestDecryptAESCBC_WrongKey(t *testing.T) {
+	original := []byte("secret invoice")
 	key, _ := GenerateAESKey()
-	ct, _ := EncryptAESCBC([]byte("tamper test"), key)
+	wrongKey, _ := GenerateAESKey()
+	ct, _ := EncryptAESCBC(original, key)
+
+	plaintext, err := DecryptAESCBC(ct, wrongKey)
+	checkNotDecrypted(t, plaintext, err, original)
+}
+
+func TestDecryptAESCBC_TamperedCiphertext(t *testing.T) {
+	original := []byte("tamper test")
+	key, _ := GenerateAESKey()
+	ct, _ := EncryptAESCBC(original, key)
 
 	// Flip a byte in the ciphertext body (after IV).
 	ct[aes.BlockSize] ^= 0xFF
 
-	_, err := DecryptAESCBC(ct, key)
-	if err == nil {
-		t.Error("expected error when ciphertext is tampered")
-	}
+	plaintext, err := DecryptAESCBC(ct, key)
+	checkNotDecrypted(t, plaintext, err, original)
 }
 
 func TestEncryptAESCBC_LargePayload(t *testing.T) {
