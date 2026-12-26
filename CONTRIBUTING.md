@@ -18,12 +18,12 @@ requests.
 
 | Tool | Minimum version | Purpose |
 | --- | --- | --- |
-| Go | 1.26 | Build and test |
-| `golangci-lint` | 1.57 | Lint (CI enforced) |
+| Go | 1.25.3 | Build and test |
+| `golangci-lint` | 2.12.2 | Lint (CI enforced) |
 | `git` | any | Version control |
 
 Install `golangci-lint` following the [official instructions](https://golangci-lint.run/usage/install/).
-Do not install it with `go install` — that may produce a version mismatch.
+CI uses the version in [ci.yml](.github/workflows/ci.yml).
 
 ### Clone and build
 
@@ -34,15 +34,15 @@ go build ./...
 ```
 
 There are no `go generate` steps or code generation scripts. The module has no
-required third-party dependencies beyond the Go standard library.
+third-party dependencies.
 
 ### Project layout
 
 ```text
 pkg/ksef/           Public API — what library consumers import
 internal/           Private implementation (not importable by external code)
-testdata/           Test fixtures: XSD schema, sample invoices, public keys
-examples/           Standalone runnable examples (same module, can use internal/)
+testdata/           Test fixtures: OpenAPI contract, XSD schema, sample invoice
+examples/           Runnable examples; they must not import internal/, because users cannot
 ```
 
 See [CLAUDE.md](CLAUDE.md) for the full architecture reference.
@@ -57,6 +57,9 @@ go test ./...
 
 All unit tests use only the standard library `testing` package and run without
 any external services or credentials. They must pass before a PR is merged.
+
+The test in `examples` compiles the quick start of the README and the examples in a
+module of their own, as users do. It fails if they import an internal package.
 
 The tests of `pkg/ksef/fa3` validate invoices against the XSD with `xmllint`, which
 is part of macOS and of the package `libxml2-utils` on Debian and Ubuntu. They are
@@ -84,43 +87,23 @@ The CI pipeline runs `golangci-lint` with the configuration in
 Integration tests exercise the real KSeF test environment. They are skipped
 unless `KSEF_INTEGRATION=true` is set.
 
-**Required environment variables:**
-
-| Variable | Description |
-| --- | --- |
-| `KSEF_INTEGRATION` | Must be `"true"` to enable integration tests |
-| `KSEF_TEST_NIP` | 10-digit NIP registered in the KSeF test environment |
-| `KSEF_TEST_TOKEN` | API token (token-based auth) |
-| `KSEF_TEST_CERT_PATH` | Path to PEM certificate (XAdES auth) |
-| `KSEF_TEST_KEY_PATH` | Path to PEM private key (XAdES auth) |
-
-At least one of `KSEF_TEST_TOKEN` or the cert+key pair must be provided.
-
-Register a free test account at [ksef-test.mf.gov.pl](https://ksef-test.mf.gov.pl).
+They need no account: they make up NIPs, sign their own certificates and can only
+reach the test environment.
 
 ```bash
-export KSEF_INTEGRATION=true
-export KSEF_TEST_NIP=9990000014
-export KSEF_TEST_TOKEN=your-token-here
-go test -v -timeout 10m ./pkg/ksef/...
+KSEF_INTEGRATION=true go test -count=1 -v -run Integration ./pkg/ksef      # client, sessions, invoices
+KSEF_INTEGRATION=true go test -count=1 -v -run Integration ./pkg/ksef/fa3  # every kind of invoice
+KSEF_INTEGRATION=true go test -count=1 -v -run Integration ./examples      # quick start of the README
 ```
 
-The integration test of the invoice builder needs no account, only
-`KSEF_INTEGRATION=true`:
-
-```bash
-KSEF_INTEGRATION=true go test -v -run Integration ./pkg/ksef/fa3
-```
-
-Integration tests are not required to pass for contributor PRs — they run in CI
-only when a maintainer triggers them with live credentials.
+CI does not run them. Run them yourself if you change how the SDK talks to KSeF.
 
 ### Running an example
 
 ```bash
 export KSEF_NIP=9990000014
 export KSEF_TOKEN=your-token-here
-go run examples/basic/main.go
+go run ./examples/basic
 ```
 
 ## Code style

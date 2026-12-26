@@ -2,16 +2,17 @@
 //
 //	authenticate → open session → build invoice → submit → poll → download → terminate → UPO
 //
+// It logs in with a KSeF token. The quick start in the README does the same with
+// a certificate and needs no account.
+//
 // Required environment variables:
 //
-//	KSEF_NIP          — 10-digit NIP registered in the KSeF test environment
-//	KSEF_TOKEN        — API token issued by the KSeF test environment
-//	KSEF_PUBKEY_PATH  — path to the KSeF test environment RSA public key PEM file
-//	                    (defaults to ../../testdata/ksef-test-public-key.pem)
+//	KSEF_NIP    — 10-digit NIP of the company that the token belongs to
+//	KSEF_TOKEN  — KSeF token of the test environment
 //
 // Run:
 //
-//	KSEF_NIP=9990000014 KSEF_TOKEN=your-token go run examples/basic/main.go
+//	KSEF_NIP=9990000014 KSEF_TOKEN=your-token go run ./examples/basic
 package main
 
 import (
@@ -19,15 +20,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
-	"net/http"
 	"os"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
-	ksef "github.com/CodartEU/ksef-go/pkg/ksef"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	"github.com/CodartEU/ksef-go/pkg/ksef/auth"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 	"github.com/CodartEU/ksef-go/pkg/ksef/fa3"
@@ -36,49 +36,29 @@ import (
 )
 
 func main() {
-	// ── Configuration from environment ───────────────────────────────────────
-
-	nip := mustEnv("KSEF_NIP")
-	token := mustEnv("KSEF_TOKEN")
-
-	pubKeyPath := os.Getenv("KSEF_PUBKEY_PATH")
-	if pubKeyPath == "" {
-		pubKeyPath = "../../testdata/ksef-test-public-key.pem"
+	nip, token := os.Getenv("KSEF_NIP"), os.Getenv("KSEF_TOKEN")
+	if nip == "" || token == "" {
+		log.Fatal("set KSEF_NIP and KSEF_TOKEN")
 	}
+	if err := run(nip, token); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	// ── Step 0: Set up the HTTP client ───────────────────────────────────────
-	//
-	// The internal httpclient wraps net/http with retry logic, structured
-	// logging, and automatic KSeF error parsing. Point it at the KSeF test
-	// environment base URL.
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	}))
-
-	hc := httpclient.New(
-		ksef.Test.BaseURL(),
-		&http.Client{Timeout: 30 * time.Second},
-		logger,
-		httpclient.DefaultRetryConfig,
-	)
-
+func run(nip, token string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	// ── Step 1: Load the KSeF environment public key ─────────────────────────
+	// ── Step 1: Create the client ────────────────────────────────────────────
 	//
-	// The KSeF test environment public key is used to encrypt the API token
-	// before submission (RSA-OAEP / SHA-256). Download the current key from:
-	// https://ksef.mf.gov.pl/static/etap3/api/KSeF-test-public.pem
+	// All packages of the SDK send their requests with it. At debug level the
+	// logger shows every request.
 
-	pubKeyPEM, err := os.ReadFile(pubKeyPath)
+	client, err := ksef.NewClient(ksef.Test, ksef.WithLogger(
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	))
 	if err != nil {
-		log.Fatalf("read public key %q: %v", pubKeyPath, err)
-	}
-	pubKey, err := ksefcrypto.LoadPublicKeyFromPEM(pubKeyPEM)
-	if err != nil {
-		log.Fatalf("parse public key: %v", err)
+		return err
 	}
 
 	// ── Step 2: Authenticate ─────────────────────────────────────────────────
@@ -86,217 +66,169 @@ func main() {
 	// TokenAuthenticator performs the full KSeF token auth flow:
 	//   challenge → encrypt token (RSA-OAEP) → submit → poll → redeem tokens
 
-	authenticator := auth.NewTokenAuthenticator(hc, pubKey)
-	authResult, err := authenticator.Authenticate(ctx, nip, token)
+	tokenKey, err := client.PublicKey(ctx, ksef.KeyUsageToken)
 	if err != nil {
-		log.Fatalf("authenticate: %v", err)
+		return err
 	}
-	fmt.Printf("Authenticated. Access token valid until %s\n",
-		authResult.AccessTokenValidUntil.Format(time.RFC3339))
+	login, err := auth.NewTokenAuthenticator(client, tokenKey).Authenticate(ctx, nip, token)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Authenticated. Access token valid until %s\n", login.AccessTokenValidUntil.Format(time.RFC3339))
 
-	// ── Step 3: Prepare session encryption ───────────────────────────────────
+	// ── Step 3: Open an online session ───────────────────────────────────────
 	//
-	// Each KSeF session uses a unique AES-256 key to encrypt invoices. The
-	// plaintext key is kept in memory; the key wrapped with RSA-OAEP is sent
-	// to KSeF when opening the session.
+	// Invoices are sent within a session and encrypted with its key.
 
-	aesKey, err := ksefcrypto.GenerateAESKey()
+	enc, err := newEncryption(ctx, client)
 	if err != nil {
-		log.Fatalf("generate AES key: %v", err)
+		return err
 	}
-
-	// Generate a random 16-byte IV for the session open request.
-	iv := make([]byte, 16)
-	if _, err := rand.Read(iv); err != nil {
-		log.Fatalf("generate IV: %v", err)
-	}
-
-	// Wrap the AES key with the KSeF environment public key.
-	encryptedAESKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pubKey, aesKey, nil)
+	sess, err := session.NewManager(client).OpenOnline(ctx, login.AccessToken, session.FormCodeFA3, enc)
 	if err != nil {
-		log.Fatalf("wrap AES key: %v", err)
+		return err
 	}
+	fmt.Printf("Session opened: ref=%s, valid until %s\n", sess.ReferenceNumber, sess.ValidUntil.Format(time.RFC3339))
 
-	enc := session.EncryptionInfo{
-		SymmetricKey:          aesKey,          // plaintext — kept in memory
-		InitializationVector:  iv,              // random IV sent to KSeF
-		EncryptedSymmetricKey: encryptedAESKey, // RSA-OAEP wrapped — sent to KSeF
-	}
-
-	// ── Step 4: Open an online session ───────────────────────────────────────
-	//
-	// An online session is a server-side context into which invoices are
-	// submitted. It expires automatically if not terminated within ~30 minutes
-	// of inactivity. Use defer to guarantee termination even on failure.
-
-	sessionMgr := session.NewManager(hc)
-	sess, err := sessionMgr.OpenOnline(ctx, authResult.AccessToken, session.FormCodeFA3, enc)
-	if err != nil {
-		log.Fatalf("open session: %v", err)
-	}
-	fmt.Printf("Session opened: ref=%s, valid until %s\n",
-		sess.ReferenceNumber, sess.ValidUntil.Format(time.RFC3339))
-
-	// Always terminate the session, even if subsequent steps fail.
+	// Close the session also if a step below fails. Closing it twice is no error.
 	defer func() {
-		tCtx, tCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer tCancel()
-		if _, err := sess.Terminate(tCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "terminate session: %v\n", err)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, closeErr := sess.Terminate(closeCtx); closeErr != nil {
+			fmt.Fprintf(os.Stderr, "terminate session: %v\n", closeErr)
 		}
 	}()
 
-	// ── Step 5: Build a FA(3) invoice ────────────────────────────────────────
-	//
-	// Use the fluent InvoiceBuilder to construct a valid FA(3) VAT invoice.
-	// Amounts are decimal strings; the builder computes VAT and the totals. If
-	// something is wrong, the error is a *fa3.ValidationError with all problems.
+	// ── Step 4: Build a FA(3) invoice ────────────────────────────────────────
 
-	now := time.Now()
-	invoiceNumber := fmt.Sprintf("FV/%04d/%02d/%02d/%d",
-		now.Year(), int(now.Month()), now.Day(), now.UnixNano()%100000)
-
-	invoiceXML, err := fa3.NewInvoiceBuilder().
-		SetSeller("Moja Firma Sp. z o.o.", nip, fa3.Adres{
-			KodKraju: "PL",
-			AdresL1:  "ul. Testowa 1",
-			AdresL2:  strptr("00-001 Warszawa"),
-		}).
-		SetBuyer(fa3.Buyer{
-			Name: "Kontrahent Sp. z o.o.",
-			NIP:  "9999999999",
-			Address: fa3.Adres{
-				KodKraju: "PL",
-				AdresL1:  "ul. Przykładowa 10",
-				AdresL2:  strptr("30-001 Kraków"),
-			},
-		}).
-		SetInvoiceNumber(invoiceNumber).
-		SetDates(now, now).
-		SetPayment(
-			fa3.PlatnoscPrzelew,
-			now.Add(14*24*time.Hour),
-			"PL61109010140000071219812874",
-		).
-		AddItem(fa3.LineItem{
-			Description:  "Usługa programistyczna",
-			Unit:         "godz",
-			Quantity:     "8",
-			UnitNetPrice: "200.00",
-			NetValue:     "1600.00",
-			VATRate:      fa3.Stawka23,
-		}).
-		AddItem(fa3.LineItem{
-			Description:  "Licencja na oprogramowanie",
-			Unit:         "szt",
-			Quantity:     "1",
-			UnitNetPrice: "500.00",
-			NetValue:     "500.00",
-			VATRate:      fa3.Stawka23,
-		}).
-		BuildXML()
+	invoiceXML, err := buildInvoice(nip)
 	if err != nil {
-		log.Fatalf("build invoice XML: %v", err)
+		return err
 	}
-	fmt.Printf("Invoice %s built (%d bytes of XML)\n", invoiceNumber, len(invoiceXML))
+	fmt.Printf("Invoice built (%d bytes of XML)\n", len(invoiceXML))
 
-	// ── Step 6: Submit the invoice ───────────────────────────────────────────
+	// ── Step 5: Submit the invoice ───────────────────────────────────────────
 	//
-	// SubmitInvoice encrypts invoiceXML with the session's AES key (AES-256-CBC)
-	// and sends the ciphertext to KSeF. It returns a reference number for
-	// tracking processing status.
+	// If the error is an *invoice.OutcomeUnknownError, KSeF may have taken the
+	// invoice. See the README for what to do before you send it again.
 
-	invoiceMgr := invoice.NewManager(hc)
-	submitResult, err := invoiceMgr.SubmitInvoice(ctx, sess, invoiceXML)
+	invoices := invoice.NewManager(client)
+	submitted, err := invoices.SubmitInvoice(ctx, sess, invoiceXML)
 	if err != nil {
-		log.Fatalf("submit invoice: %v", err)
+		return err
 	}
-	fmt.Printf("Invoice submitted: ref=%s\n", submitResult.ReferenceNumber)
+	fmt.Printf("Invoice submitted: ref=%s\n", submitted.ReferenceNumber)
 
-	// ── Step 7: Poll until processed ─────────────────────────────────────────
-	//
-	// KSeF processes invoices asynchronously. PollUntilProcessed uses
-	// exponential backoff (starting at 3s, capped at 30s) until a terminal
-	// status is reached (accepted or error).
+	// ── Step 6: Poll until processed ─────────────────────────────────────────
 
-	fmt.Println("Waiting for KSeF to process the invoice...")
-	invoiceStatus, err := invoiceMgr.PollUntilProcessed(ctx, sess, submitResult.ReferenceNumber, 3*time.Second)
+	status, err := invoices.PollUntilProcessed(ctx, sess, submitted.ReferenceNumber, time.Second)
 	if err != nil {
-		log.Fatalf("poll invoice status: %v", err)
+		return err
 	}
-
-	if !invoiceStatus.Status.Code.IsAccepted() {
-		log.Fatalf("invoice rejected (status %d): %s\n  details: %v",
-			invoiceStatus.Status.Code,
-			invoiceStatus.Status.Description,
-			invoiceStatus.Status.Details,
-		)
+	if !status.Status.Code.IsAccepted() {
+		return fmt.Errorf("invoice rejected (status %d): %s, details: %v",
+			status.Status.Code, status.Status.Description, status.Status.Details)
 	}
-	fmt.Printf("Invoice accepted!\n  KSeF number: %s\n  Invoice number: %s\n",
-		invoiceStatus.KSeFNumber, invoiceStatus.InvoiceNumber)
+	fmt.Printf("Invoice accepted!\n  KSeF number: %s\n  Invoice number: %s\n", status.KSeFNumber, status.InvoiceNumber)
 
-	// ── Step 8: Download the invoice XML from the repository ─────────────────
-	//
-	// Once accepted, the invoice is available in the KSeF repository by its
-	// permanent KSeF number.
+	// ── Step 7: Download the invoice from the repository ─────────────────────
 
-	downloadedXML, err := invoiceMgr.DownloadInvoice(ctx, sess, invoiceStatus.KSeFNumber)
+	stored, err := download(ctx, invoices, sess, status.KSeFNumber)
 	if err != nil {
-		log.Fatalf("download invoice: %v", err)
+		return err
 	}
-	fmt.Printf("Invoice downloaded from repository (%d bytes)\n", len(downloadedXML))
+	fmt.Printf("Invoice downloaded from repository (%d bytes)\n", len(stored))
 
-	// ── Step 9: Terminate the session ────────────────────────────────────────
+	// ── Step 8: Terminate the session ────────────────────────────────────────
 	//
-	// Terminating explicitly triggers immediate session processing. After this
-	// call the session transitions to StatusClosed (170) and then to
-	// StatusProcessedOK (200) once KSeF finishes. The deferred terminate above
-	// handles the case where we reach this point or bail out early.
-	//
-	// We call it here explicitly so we can log session statistics.
+	// KSeF then creates the UPO of the whole session, see examples/batch.
 
-	sessionStatus, err := sess.Terminate(ctx)
+	closed, err := sess.Terminate(ctx)
 	if err != nil {
-		log.Fatalf("terminate session: %v", err)
+		return err
 	}
-	fmt.Printf("Session terminated: status=%d (%s)\n",
-		sessionStatus.Status.Code, sessionStatus.Status.Description)
-	if sessionStatus.InvoiceCount != nil {
-		fmt.Printf("  Invoices: total=%d accepted=%d rejected=%d\n",
-			*sessionStatus.InvoiceCount,
-			*sessionStatus.SuccessfulInvoiceCount,
-			*sessionStatus.FailedInvoiceCount,
-		)
-	}
+	fmt.Printf("Session terminated: status=%d (%s)\n", closed.Status.Code, closed.Status.Description)
 
-	// ── Step 10: Download the individual UPO ─────────────────────────────────
+	// ── Step 9: Download the UPO of the invoice ──────────────────────────────
 	//
 	// UPO (Urzędowe Potwierdzenie Odbioru) is the official receipt confirming
-	// KSeF accepted the invoice. It is available immediately after the invoice
-	// reaches StatusAccepted, even before the session is fully processed.
+	// that KSeF accepted the invoice. It is available as soon as the invoice is
+	// accepted, also before the session is closed.
 
-	upoBytes, err := invoiceMgr.DownloadUPO(ctx, sess, submitResult.ReferenceNumber)
+	upo, err := invoices.DownloadUPO(ctx, sess, submitted.ReferenceNumber)
 	if err != nil {
-		log.Fatalf("download UPO: %v", err)
+		return err
 	}
-	fmt.Printf("UPO downloaded (%d bytes)\n", len(upoBytes))
-
-	// Write the UPO to a local file for inspection.
-	upoFile := invoiceStatus.KSeFNumber + ".upo.xml"
-	if err := os.WriteFile(upoFile, upoBytes, 0o644); err != nil {
-		log.Fatalf("write UPO file: %v", err)
+	if err := os.WriteFile("upo.xml", upo, 0o600); err != nil { //nolint:gosec // fixed name
+		return err
 	}
-	fmt.Printf("UPO saved to %s\n", upoFile)
+	fmt.Println("UPO saved to upo.xml")
+	return nil
 }
 
-// mustEnv returns the value of the named environment variable or exits with an
-// error message if it is not set.
-func strptr(s string) *string { return &s }
-
-func mustEnv(key string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		log.Fatalf("required environment variable %s is not set", key)
+// newEncryption creates the key of a session. KSeF gets it encrypted with its
+// public key.
+func newEncryption(ctx context.Context, client *ksef.Client) (session.EncryptionInfo, error) {
+	var enc session.EncryptionInfo
+	publicKey, err := client.PublicKey(ctx, ksef.KeyUsageSymmetricKey)
+	if err != nil {
+		return enc, err
 	}
-	return v
+	if enc.SymmetricKey, err = ksefcrypto.GenerateAESKey(); err != nil {
+		return enc, err
+	}
+	enc.InitializationVector = make([]byte, 16)
+	if _, err = rand.Read(enc.InitializationVector); err != nil {
+		return enc, err
+	}
+	enc.EncryptedSymmetricKey, err = rsa.EncryptOAEP(sha256.New(), rand.Reader, publicKey, enc.SymmetricKey, nil)
+	return enc, err
+}
+
+// buildInvoice builds an invoice with a new number. Amounts are decimal strings;
+// the builder computes VAT and the totals. If something is wrong, the error is a
+// *fa3.ValidationError with all problems.
+func buildInvoice(sellerNIP string) ([]byte, error) {
+	now := time.Now()
+	return fa3.NewInvoiceBuilder().
+		SetSeller("Moja Firma Sp. z o.o.", sellerNIP, fa3.Adres{
+			KodKraju: "PL", AdresL1: "ul. Testowa 1, 00-001 Warszawa",
+		}).
+		SetBuyer(fa3.Buyer{
+			Name: "Kontrahent Sp. z o.o.", NIP: "9999999999",
+			Address: fa3.Adres{KodKraju: "PL", AdresL1: "ul. Przykładowa 10, 30-001 Kraków"},
+		}).
+		SetInvoiceNumber(now.Format("FV/2006/01/02/150405.000")).
+		SetDates(now, now).
+		SetPayment(fa3.PlatnoscPrzelew, now.AddDate(0, 0, 14), "PL61109010140000071219812874").
+		AddItem(fa3.LineItem{
+			Description: "Usługa programistyczna", Unit: "godz.",
+			Quantity: "8", UnitNetPrice: "200.00", NetValue: "1600.00", VATRate: fa3.Stawka23,
+		}).
+		AddItem(fa3.LineItem{
+			Description: "Licencja na oprogramowanie", Unit: "szt.",
+			Quantity: "1", UnitNetPrice: "500.00", NetValue: "500.00", VATRate: fa3.Stawka23,
+		}).
+		BuildXML()
+}
+
+// download waits until an accepted invoice is available in the repository, which
+// takes some seconds.
+func download(
+	ctx context.Context, invoices *invoice.Manager, sess *session.OnlineSession, ksefNumber string,
+) ([]byte, error) {
+	const notYetAvailable = 21165
+	for {
+		doc, err := invoices.DownloadInvoice(ctx, sess, ksefNumber)
+		var ksefErr *ksef.KSeFError
+		if !errors.As(err, &ksefErr) || len(ksefErr.Exceptions) == 0 ||
+			ksefErr.Exceptions[0].ExceptionCode != notYetAvailable {
+			return doc, err
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }

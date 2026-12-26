@@ -255,16 +255,15 @@ func TestDecryptInvoice_TamperedEncryptedKey(t *testing.T) {
 }
 
 func TestDecryptInvoice_TamperedEncryptedInvoice(t *testing.T) {
+	original := []byte("<Faktura/>")
 	priv, pub := generateTestKeyPair(t, 2048)
-	ei, ek, _ := EncryptInvoice([]byte("<Faktura/>"), pub)
+	ei, ek, _ := EncryptInvoice(original, pub)
 
 	// Tamper with the ciphertext body (after the IV).
 	ei[len(ei)-1] ^= 0xFF
 
-	_, err := DecryptInvoice(ei, ek, priv)
-	if err == nil {
-		t.Error("expected error for tampered encrypted invoice")
-	}
+	plaintext, err := DecryptInvoice(ei, ek, priv)
+	checkNotDecrypted(t, plaintext, err, original)
 }
 
 func TestEncryptInvoice_InvalidPublicKey(t *testing.T) {

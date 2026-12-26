@@ -9,12 +9,16 @@ import (
 	"fmt"
 )
 
-// EncryptInvoice encrypts invoiceXML for submission to KSeF.
+// EncryptInvoice encrypts invoiceXML with a new key.
 //
-// It generates a random AES-256 key, encrypts the invoice XML with
+// KSeF does not accept the result in an online session: there the initialization
+// vector belongs to the session and is not part of the encrypted invoice. The
+// method SubmitInvoice of package invoice encrypts invoices itself; to do the same,
+// use [EncryptAESCBCWithIV].
+//
+// EncryptInvoice generates a random AES-256 key, encrypts the invoice XML with
 // AES-256-CBC (IV prepended), and wraps the AES key with RSA-OAEP using
-// ksefPublicKey. Both blobs are returned so the caller can include them in the
-// KSeF submission request.
+// ksefPublicKey. [DecryptInvoice] reverses this.
 func EncryptInvoice(invoiceXML []byte, ksefPublicKey *rsa.PublicKey) (encryptedInvoice, encryptedKey []byte, err error) {
 	aesKey, err := GenerateAESKey()
 	if err != nil {

@@ -5,11 +5,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
-	"encoding/json"
 	"fmt"
-	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 )
 
@@ -24,21 +22,12 @@ import (
 //  5. POST /auth/token/redeem — exchange the operation token for access and
 //     refresh tokens.
 type XAdESAuthenticator struct {
-	http         *httpclient.Client
-	pollInterval time.Duration
-	pollTimeout  time.Duration
+	login
 }
 
 // NewXAdESAuthenticator creates an XAdESAuthenticator.
-//
-// hc is the internal HTTP client already configured with the correct base URL
-// and retry policy.
-func NewXAdESAuthenticator(hc *httpclient.Client) *XAdESAuthenticator {
-	return &XAdESAuthenticator{
-		http:         hc,
-		pollInterval: time.Second,
-		pollTimeout:  30 * time.Second,
-	}
+func NewXAdESAuthenticator(client *ksef.Client) *XAdESAuthenticator {
+	return &XAdESAuthenticator{login: newLogin(client)}
 }
 
 // Authenticate executes the full KSeF XAdES authentication flow and returns
@@ -55,114 +44,27 @@ func (a *XAdESAuthenticator) Authenticate(ctx context.Context, nip string, certP
 		return nil, fmt.Errorf("auth/xades: parse credentials: %w", err)
 	}
 
-	// Step 1: obtain challenge.
 	ch, err := a.getChallenge(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("auth/xades: get challenge: %w", err)
+		return nil, fmt.Errorf("auth/xades: %w", err)
 	}
-
-	// Step 2: build and sign the AuthTokenRequest XML.
 	signedXML, err := buildAndSign(ch.Challenge, nip, cert, privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("auth/xades: build signed XML: %w", err)
 	}
 
-	// Step 3: submit the signed XML document.
-	initResp, err := a.submitXAdES(ctx, signedXML)
+	operation, err := a.submit(ctx, "/auth/xades-signature", "application/xml", signedXML)
 	if err != nil {
 		return nil, fmt.Errorf("auth/xades: submit signature: %w", err)
 	}
-
-	// Step 4: poll until authentication completes.
-	if err := a.pollUntilDone(ctx, initResp.ReferenceNumber, initResp.AuthenticationToken.Token); err != nil {
-		return nil, fmt.Errorf("auth/xades: poll status: %w", err)
-	}
-
-	// Step 5: redeem operation token for access + refresh tokens.
-	tokens, err := a.redeemTokens(ctx, initResp.AuthenticationToken.Token)
+	result, err := a.finish(ctx, operation)
 	if err != nil {
-		return nil, fmt.Errorf("auth/xades: redeem tokens: %w", err)
+		return nil, fmt.Errorf("auth/xades: %w", err)
 	}
-
-	return &AuthResult{
-		AccessToken:            tokens.AccessToken.Token,
-		AccessTokenValidUntil:  tokens.AccessToken.ValidUntil,
-		RefreshToken:           tokens.RefreshToken.Token,
-		RefreshTokenValidUntil: tokens.RefreshToken.ValidUntil,
-		ReferenceNumber:        initResp.ReferenceNumber,
-	}, nil
+	return result, nil
 }
 
 // ── private helpers ───────────────────────────────────────────────────────────
-
-func (a *XAdESAuthenticator) getChallenge(ctx context.Context) (*challengeResponse, error) {
-	raw, err := a.http.Post(ctx, "/auth/challenge", nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	var resp challengeResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-	return &resp, nil
-}
-
-func (a *XAdESAuthenticator) submitXAdES(ctx context.Context, signedXML []byte) (*authInitResponse, error) {
-	raw, err := a.http.PostRaw(ctx, "/auth/xades-signature", "application/xml", signedXML, nil)
-	if err != nil {
-		return nil, err
-	}
-	var resp authInitResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-	return &resp, nil
-}
-
-func (a *XAdESAuthenticator) pollUntilDone(ctx context.Context, referenceNumber, authToken string) error {
-	headers := map[string]string{"Authorization": "Bearer " + authToken}
-	deadline := time.Now().Add(a.pollTimeout)
-
-	for {
-		raw, err := a.http.Get(ctx, "/auth/"+referenceNumber, headers)
-		if err != nil {
-			return err
-		}
-		var resp authStatusResponse
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			return fmt.Errorf("decode response: %w", err)
-		}
-
-		switch resp.Status.Code {
-		case 100:
-			// authentication in progress — continue polling
-		case 200:
-			return nil
-		default:
-			return fmt.Errorf("authentication failed (status %d): %s", resp.Status.Code, resp.Status.Description)
-		}
-
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for authentication to complete")
-		}
-		if err := sleepContext(ctx, a.pollInterval); err != nil {
-			return err
-		}
-	}
-}
-
-func (a *XAdESAuthenticator) redeemTokens(ctx context.Context, authToken string) (*authTokensResponse, error) {
-	headers := map[string]string{"Authorization": "Bearer " + authToken}
-	raw, err := a.http.Post(ctx, "/auth/token/redeem", nil, headers)
-	if err != nil {
-		return nil, err
-	}
-	var resp authTokensResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-	return &resp, nil
-}
 
 // buildAndSign constructs the canonical AuthTokenRequest document and applies
 // an enveloped XAdES-BES signature.

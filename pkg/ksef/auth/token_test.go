@@ -8,14 +8,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/internal/kseftest"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
+	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 )
 
 // ── shared test fixtures ──────────────────────────────────────────────────────
@@ -86,11 +87,8 @@ func makeRedeemRespJSON(accessToken, refreshToken string) []byte {
 // with a short poll interval / timeout suitable for unit tests.
 func newTestAuthenticator(t *testing.T, handler http.Handler) *TokenAuthenticator {
 	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
-	a := NewTokenAuthenticator(hc, &testKey.PublicKey)
+	client := kseftest.NewClient(t, handler)
+	a := NewTokenAuthenticator(client, &testKey.PublicKey)
 	a.pollInterval = time.Millisecond
 	a.pollTimeout = 200 * time.Millisecond
 	return a
@@ -377,5 +375,46 @@ func TestEncryptToken(t *testing.T) {
 	const want = "my-ksef-token|1752236636015"
 	if string(plaintext) != want {
 		t.Errorf("decrypted plaintext = %q, want %q", string(plaintext), want)
+	}
+}
+
+// TestAuthenticate_IsRepeated loses the first response to every request. KSeF
+// accepts a challenge and hands out the tokens only once, so repeating cannot
+// log in twice.
+func TestAuthenticate_IsRepeated(t *testing.T) {
+	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC("5265877635")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, authenticate := range map[string]func(*ksef.Client) (*AuthResult, error){
+		"token": func(client *ksef.Client) (*AuthResult, error) {
+			return NewTokenAuthenticator(client, &testKey.PublicKey).Authenticate(t.Context(), "5265877635", "token")
+		},
+		"XAdES": func(client *ksef.Client) (*AuthResult, error) {
+			return NewXAdESAuthenticator(client).Authenticate(t.Context(), "5265877635", certPEM, keyPEM)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			for pattern, body := range map[string][]byte{
+				"POST /auth/challenge":       makeChallengeJSON("challenge", 1),
+				"POST /auth/ksef-token":      makeInitRespJSON("ref", "operation"),
+				"POST /auth/xades-signature": makeInitRespJSON("ref", "operation"),
+				"GET /auth/ref":              makeStatusJSON(200, "OK"),
+				"POST /auth/token/redeem":    makeRedeemRespJSON("access", "refresh"),
+			} {
+				var received atomic.Int32
+				mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+					if received.Add(1) == 1 {
+						panic(http.ErrAbortHandler)
+					}
+					writeJSON(w, http.StatusOK, body)
+				})
+			}
+			result, err := authenticate(kseftest.NewClient(t, mux, ksef.WithRetryConfig(1, 0)))
+			if err != nil || result.AccessToken != "access" {
+				t.Errorf("got %+v, error %v", result, err)
+			}
+		})
 	}
 }

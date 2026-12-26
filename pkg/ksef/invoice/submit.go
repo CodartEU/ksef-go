@@ -5,22 +5,24 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 	"github.com/CodartEU/ksef-go/pkg/ksef/session"
 )
 
-// Manager handles invoice submission and status operations within a KSeF
-// online session.
+// Manager sends, looks up, queries and downloads invoices. It is safe for
+// concurrent use by multiple goroutines.
 type Manager struct {
-	http *httpclient.Client
+	client *ksef.Client
 }
 
-// NewManager creates a Manager using the given internal HTTP client.
-func NewManager(hc *httpclient.Client) *Manager {
-	return &Manager{http: hc}
+// NewManager creates a Manager.
+func NewManager(client *ksef.Client) *Manager {
+	return &Manager{client: client}
 }
 
 // SubmitInvoice encrypts invoiceXML using the session's AES key and submits
@@ -30,12 +32,14 @@ func NewManager(hc *httpclient.Client) *Manager {
 // [session.EncryptionInfo.SymmetricKey] set so that the AES key is available
 // for encryption.
 //
-// The encrypted content uses AES-256-CBC with a freshly generated random IV
-// prepended to the ciphertext, which is then base64-encoded for the API.
-//
 // Returns a [SubmitResult] whose ReferenceNumber can be passed to
 // [Manager.GetInvoiceStatus] or [Manager.PollUntilProcessed] to track
 // processing.
+//
+// The invoice is only sent again if KSeF surely did not take it: if there was no
+// connection, or after HTTP 429. If it is unknown whether KSeF took it, the error
+// is an [*OutcomeUnknownError]. All other errors mean that KSeF does not have the
+// invoice.
 func (m *Manager) SubmitInvoice(ctx context.Context, s *session.OnlineSession, invoiceXML []byte) (*SubmitResult, error) {
 	if len(s.AESKey) == 0 {
 		return nil, fmt.Errorf("invoice: submit: session AES key is missing; set EncryptionInfo.SymmetricKey when opening the session")
@@ -59,25 +63,36 @@ func (m *Manager) SubmitInvoice(ctx context.Context, s *session.OnlineSession, i
 	encDigest := sha256.Sum256(encBytes)
 	encHashB64 := base64.StdEncoding.EncodeToString(encDigest[:])
 
-	body := sendInvoiceRequest{
+	body, err := json.Marshal(sendInvoiceRequest{
 		InvoiceHash:             invoiceHashB64,
 		InvoiceSize:             int64(len(invoiceXML)),
 		EncryptedInvoiceHash:    encHashB64,
 		EncryptedInvoiceSize:    int64(len(encBytes)),
 		EncryptedInvoiceContent: base64.StdEncoding.EncodeToString(encBytes),
-	}
-
-	path := "/sessions/online/" + s.ReferenceNumber + "/invoices"
-	headers := map[string]string{"Authorization": "Bearer " + s.AccessToken()}
-
-	raw, err := m.http.Post(ctx, path, body, headers)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("invoice: submit: %w", err)
+		return nil, fmt.Errorf("invoice: submit: encode request: %w", err)
 	}
 
+	// Not repeatable: KSeF would take the invoice twice and refuse the second one,
+	// whose reference number the caller would get.
+	raw, err := m.client.Do(ctx, ksef.Request{
+		Method:      http.MethodPost,
+		Path:        "/sessions/online/" + s.ReferenceNumber + "/invoices",
+		AccessToken: s.AccessToken(),
+		Body:        body,
+	})
 	var resp sendInvoiceResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("invoice: submit: decode response: %w", err)
+	if err == nil {
+		if err = json.Unmarshal(raw, &resp); err == nil && resp.ReferenceNumber == "" {
+			err = errors.New("the response has no reference number")
+		}
+	}
+	if err != nil {
+		if maybeTaken(err) {
+			err = &OutcomeUnknownError{InvoiceHash: invoiceHashB64, Cause: err}
+		}
+		return nil, fmt.Errorf("invoice: submit: %w", err)
 	}
 
 	return &SubmitResult{ReferenceNumber: resp.ReferenceNumber}, nil

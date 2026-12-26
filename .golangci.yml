@@ -140,6 +140,11 @@ linters:
       - path: ^examples/
         linters:
           - errcheck
+      - path: ^examples/.*/main\.go$
+        linters:  # an example should be short and read from top to bottom
+          - funlen
+          - mnd
+          - wrapcheck  # the errors of the SDK say what failed
 
 formatters:
   enable:

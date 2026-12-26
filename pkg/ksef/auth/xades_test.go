@@ -6,13 +6,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
+	"github.com/CodartEU/ksef-go/internal/kseftest"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 )
 
@@ -22,11 +21,8 @@ import (
 // returns an XAdESAuthenticator pointed at it with short poll intervals.
 func newTestXAdESAuthenticator(t *testing.T, handler http.Handler) (*XAdESAuthenticator, []byte, []byte) {
 	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-
-	hc := httpclient.New(srv.URL, srv.Client(), nil, httpclient.RetryConfig{MaxRetries: 0})
-	a := NewXAdESAuthenticator(hc)
+	client := kseftest.NewClient(t, handler)
+	a := NewXAdESAuthenticator(client)
 	a.pollInterval = time.Millisecond
 	a.pollTimeout = 200 * time.Millisecond
 

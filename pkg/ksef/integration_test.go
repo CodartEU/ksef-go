@@ -1,35 +1,22 @@
-// Package ksef_test contains integration tests for the KSeF SDK.
-//
-// Integration tests require live KSeF test-environment credentials and are
-// skipped unless the KSEF_INTEGRATION environment variable is set to "true".
-//
-// Required environment variables:
-//
-//	KSEF_INTEGRATION=true       — enable this test file
-//	KSEF_TEST_NIP               — 10-digit NIP registered in the test environment
-//
-// At least one of the following credential sets must be provided:
-//
-//	KSEF_TEST_TOKEN             — token-based auth token
-//	KSEF_TEST_CERT_PATH         — path to PEM certificate for XAdES auth
-//	KSEF_TEST_KEY_PATH          — path to PEM private key for XAdES auth
 package ksef_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/CodartEU/ksef-go/internal/httpclient"
-	ksef "github.com/CodartEU/ksef-go/pkg/ksef"
+	"github.com/CodartEU/ksef-go/pkg/ksef"
 	"github.com/CodartEU/ksef-go/pkg/ksef/auth"
 	ksefcrypto "github.com/CodartEU/ksef-go/pkg/ksef/crypto"
 	"github.com/CodartEU/ksef-go/pkg/ksef/fa3"
@@ -37,440 +24,316 @@ import (
 	"github.com/CodartEU/ksef-go/pkg/ksef/session"
 )
 
-// TestMain skips the entire file when KSEF_INTEGRATION is not "true".
-func TestMain(m *testing.M) {
+// The integration tests use the KSeF test environment. They need no account: the
+// companies are made up and their certificates self-signed.
+//
+//	KSEF_INTEGRATION=true go test -run Integration ./pkg/ksef
+
+// TestIntegration_RoundTrip logs in with a certificate and with a KSeF token,
+// sends an invoice and downloads it and its UPO.
+func TestIntegration_RoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx, c := newCompany(t)
+
+	c.accessToken = c.logInWithToken(ctx, t)
+	s := c.openSession(ctx, t)
+	if valid := time.Until(s.ValidUntil); valid < 11*time.Hour || valid > 13*time.Hour {
+		t.Errorf("the session is valid for %s, the documentation says 12 hours", valid)
+	}
+
+	doc := c.invoice(t, "FV/1")
+	sent, err := c.invoices.SubmitInvoice(ctx, s, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := c.waitUntilAccepted(ctx, t, s, sent.ReferenceNumber)
+	found, err := c.invoices.FindInvoice(ctx, s, status.InvoiceHash)
+	if err != nil || found.KSeFNumber != status.KSeFNumber {
+		t.Errorf("FindInvoice: %+v, error %v", found, err)
+	}
+
+	stored, err := c.invoices.DownloadInvoice(ctx, s, status.KSeFNumber)
+	for ; hasCode(err, notYetAvailable); stored, err = c.invoices.DownloadInvoice(ctx, s, status.KSeFNumber) {
+		time.Sleep(time.Second)
+	}
+	if err != nil || !bytes.Equal(stored, doc) {
+		t.Errorf("the downloaded invoice differs, error %v", err)
+	}
+	for range 2 { // closing a closed session is no error
+		closed, closeErr := s.Terminate(ctx)
+		if closeErr != nil || closed.Status.Code == session.StatusOpened {
+			t.Errorf("Terminate: %+v, error %v", closed, closeErr)
+		}
+	}
+	upo, err := c.invoices.DownloadUPO(ctx, s, sent.ReferenceNumber)
+	if err != nil || !bytes.Contains(upo, []byte(status.KSeFNumber)) {
+		t.Errorf("the UPO does not have the KSeF number, error %v", err)
+	}
+}
+
+const notYetAvailable = 21165
+
+func hasCode(err error, code int32) bool {
+	var ksefErr *ksef.KSeFError
+	return errors.As(err, &ksefErr) && len(ksefErr.Exceptions) > 0 && ksefErr.Exceptions[0].ExceptionCode == code
+}
+
+// TestIntegration_LostResponse drops the response of KSeF to an invoice. The
+// invoice must be in KSeF once, and the caller must be able to find it.
+func TestIntegration_LostResponse(t *testing.T) {
+	t.Parallel()
+	ctx, c := newCompany(t, ksef.WithHTTPClient(&http.Client{Transport: losesInvoiceResponses{}}))
+	s := c.openSession(ctx, t)
+
+	_, err := c.invoices.SubmitInvoice(ctx, s, c.invoice(t, "FV/1"))
+	var unknown *invoice.OutcomeUnknownError
+	if !errors.As(err, &unknown) {
+		t.Fatalf("got error %v", err)
+	}
+	status, err := s.Terminate(ctx) // now KSeF cannot get the invoice anymore
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.InvoiceCount == nil || *status.InvoiceCount != 1 {
+		t.Errorf("the session has %v invoices, want 1", status.InvoiceCount)
+	}
+	found, err := c.invoices.FindInvoice(ctx, s, unknown.InvoiceHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitUntilAccepted(ctx, t, s, found.ReferenceNumber)
+	if _, err := c.invoices.FindInvoice(ctx, s, "unknown"); !errors.Is(err, invoice.ErrInvoiceNotFound) {
+		t.Errorf("FindInvoice of an unknown invoice: %v", err)
+	}
+}
+
+// losesInvoiceResponses sends invoices to KSeF, but does not return the answer.
+type losesInvoiceResponses struct{}
+
+func (losesInvoiceResponses) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && strings.HasSuffix(r.URL.Path, "/invoices") && r.Method == http.MethodPost {
+		_ = resp.Body.Close()
+		return nil, errors.New("connection lost")
+	}
+	return resp, err
+}
+
+// TestIntegration_EmptySession closes a session without invoices twice.
+func TestIntegration_EmptySession(t *testing.T) {
+	t.Parallel()
+	ctx, c := newCompany(t)
+	s := c.openSession(ctx, t)
+	for range 2 {
+		status, err := s.Terminate(ctx)
+		if err != nil || status.Status.Code != session.StatusCancelled {
+			t.Fatalf("Terminate: %+v, error %v", status, err)
+		}
+	}
+}
+
+// TestIntegration_QueryAllPages expects every invoice exactly once.
+func TestIntegration_QueryAllPages(t *testing.T) {
+	t.Parallel()
+	ctx, c := newCompany(t)
+	s := c.openSession(ctx, t)
+	const count, pageSize = 11, 10
+	want := map[string]bool{}
+	var last *invoice.SubmitResult
+	for i := range count {
+		number := fmt.Sprintf("FV/%d", i)
+		want[number] = true
+		var err error
+		if last, err = c.invoices.SubmitInvoice(ctx, s, c.invoice(t, number)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.waitUntilAccepted(ctx, t, s, last.ReferenceNumber)
+
+	// KSeF needs some seconds until a query returns new invoices.
+	var got map[string]bool
+	for attempt := 0; attempt < 5 && len(got) < count; attempt++ {
+		time.Sleep(3 * time.Second)
+		got = map[string]bool{}
+		filters := invoice.InvoiceQueryFilters{
+			SubjectType: invoice.SubjectSeller,
+			DateRange:   invoice.QueryDateRange{DateType: invoice.DateTypeInvoicing, From: time.Now().Add(-time.Hour)},
+			PageSize:    pageSize,
+		}
+		for {
+			page, err := c.invoices.QueryInvoices(ctx, s, filters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, found := range page.Invoices {
+				if got[found.InvoiceNumber] || !want[found.InvoiceNumber] {
+					t.Errorf("%s was returned twice or is unknown", found.InvoiceNumber)
+				}
+				got[found.InvoiceNumber] = true
+			}
+			if !page.HasMore {
+				break
+			}
+			filters.PageOffset = page.NextPageOffset
+		}
+	}
+	if len(got) != count {
+		t.Errorf("the query returned %d of %d invoices", len(got), count)
+	}
+}
+
+// company is a made-up company that is logged in to the KSeF test environment.
+type company struct {
+	nip         string
+	client      *ksef.Client
+	accessToken string
+	invoices    *invoice.Manager
+}
+
+func newCompany(t *testing.T, opts ...ksef.Option) (context.Context, *company) {
+	t.Helper()
 	if os.Getenv("KSEF_INTEGRATION") != "true" {
-		fmt.Println("skipping integration tests: KSEF_INTEGRATION != true")
-		os.Exit(0)
+		t.Skip("set KSEF_INTEGRATION=true to use the KSeF test environment")
 	}
-	os.Exit(m.Run())
-}
-
-// TestIntegrationRoundTrip performs a full invoice round-trip against the KSeF
-// test environment:
-//
-//  1. Authenticate (token and/or XAdES)
-//  2. Open an online session
-//  3. Build a sample FA(3) invoice
-//  4. Submit the invoice
-//  5. Poll until processing completes
-//  6. Verify the assigned KSeF number
-//  7. Download the invoice XML
-//  8. Terminate the session
-//  9. Download the UPO
-func TestIntegrationRoundTrip(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	nip := requireEnv(t, "KSEF_TEST_NIP")
-
-	hc := httpclient.New(
-		ksef.Test.BaseURL(),
-		nil,
-		nil,
-		httpclient.DefaultRetryConfig,
-	)
-
-	// State accumulated across subtests.
-	var (
-		authResult    *auth.AuthResult
-		sess          *session.OnlineSession
-		submitResult  *invoice.SubmitResult
-		invoiceStatus *invoice.InvoiceStatus
-		terminated    bool
-	)
-
-	// Ensure the session is terminated even if the test panics or exits early.
-	t.Cleanup(func() {
-		if !terminated && sess != nil {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			if _, err := sess.Terminate(cleanupCtx); err != nil {
-				t.Logf("cleanup: terminate session: %v", err)
-			}
-		}
-	})
-
-	// ── Step 1: Authenticate ─────────────────────────────────────────────────
-
-	t.Run("Authenticate", func(t *testing.T) {
-		token := os.Getenv("KSEF_TEST_TOKEN")
-		certPath := os.Getenv("KSEF_TEST_CERT_PATH")
-		keyPath := os.Getenv("KSEF_TEST_KEY_PATH")
-
-		if token == "" && (certPath == "" || keyPath == "") {
-			t.Skip("no credentials: set KSEF_TEST_TOKEN or (KSEF_TEST_CERT_PATH + KSEF_TEST_KEY_PATH)")
-		}
-
-		// Token-based authentication.
-		if token != "" {
-			t.Run("Token", func(t *testing.T) {
-				pubKey := loadKSeFPublicKey(t)
-				a := auth.NewTokenAuthenticator(hc, pubKey)
-				result, err := a.Authenticate(ctx, nip, token)
-				if err != nil {
-					t.Fatalf("token auth failed: %v", err)
-				}
-				if authResult == nil {
-					authResult = result // first success is used for the session
-				}
-				t.Logf("token auth OK: ref=%s, valid until %v",
-					result.ReferenceNumber, result.AccessTokenValidUntil)
-			})
-		}
-
-		// XAdES certificate-based authentication.
-		if certPath != "" && keyPath != "" {
-			t.Run("XAdES", func(t *testing.T) {
-				certPEM, err := os.ReadFile(certPath)
-				if err != nil {
-					t.Fatalf("read certificate %q: %v", certPath, err)
-				}
-				keyPEM, err := os.ReadFile(keyPath)
-				if err != nil {
-					t.Fatalf("read private key %q: %v", keyPath, err)
-				}
-				a := auth.NewXAdESAuthenticator(hc)
-				result, err := a.Authenticate(ctx, nip, certPEM, keyPEM)
-				if err != nil {
-					t.Fatalf("XAdES auth failed: %v", err)
-				}
-				if authResult == nil {
-					authResult = result
-				}
-				t.Logf("XAdES auth OK: ref=%s, valid until %v",
-					result.ReferenceNumber, result.AccessTokenValidUntil)
-			})
-		}
-	})
-	if t.Failed() || authResult == nil {
-		return
-	}
-
-	// ── Step 2: Open online session ──────────────────────────────────────────
-
-	t.Run("OpenOnlineSession", func(t *testing.T) {
-		enc := buildEncryptionInfo(t)
-		t.Logf("session open request: formCode=%s encryptedKeyLen=%d ivLen=%d",
-			session.FormCodeFA3, len(enc.EncryptedSymmetricKey), len(enc.InitializationVector))
-
-		mgr := session.NewManager(hc)
-		var err error
-		sess, err = mgr.OpenOnline(ctx, authResult.AccessToken, session.FormCodeFA3, enc)
-		if err != nil {
-			t.Fatalf("open session: %v", err)
-		}
-		t.Logf("session opened: ref=%s, valid until %v", sess.ReferenceNumber, sess.ValidUntil)
-
-		// Log the session status immediately after opening to confirm it is active.
-		status, statusErr := sess.Status(ctx)
-		if statusErr != nil {
-			t.Logf("session status (post-open): error: %v", statusErr)
-		} else {
-			t.Logf("session status (post-open): code=%d description=%q details=%v",
-				status.Status.Code, status.Status.Description, status.Status.Details)
-		}
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 3: Build sample invoice ─────────────────────────────────────────
-
-	var invoiceXML []byte
-	t.Run("BuildInvoice", func(t *testing.T) {
-		var err error
-		invoiceXML, err = buildSampleInvoice(nip)
-		if err != nil {
-			t.Fatalf("build invoice: %v", err)
-		}
-		t.Logf("invoice XML built: %d bytes", len(invoiceXML))
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 4: Submit the invoice ───────────────────────────────────────────
-
-	t.Run("SubmitInvoice", func(t *testing.T) {
-		// Re-check session status immediately before submitting.
-		preSendStatus, statusErr := sess.Status(ctx)
-		if statusErr != nil {
-			t.Logf("pre-submit session status: error: %v", statusErr)
-		} else {
-			t.Logf("pre-submit session status: code=%d description=%q details=%v",
-				preSendStatus.Status.Code, preSendStatus.Status.Description, preSendStatus.Status.Details)
-		}
-
-		mgr := invoice.NewManager(hc)
-		t.Logf("submit request: sessionRef=%s invoiceXMLLen=%d aesKeyLen=%d ivLen=%d",
-			sess.ReferenceNumber, len(invoiceXML), len(sess.AESKey), len(sess.IV))
-		var err error
-		submitResult, err = mgr.SubmitInvoice(ctx, sess, invoiceXML)
-		if err != nil {
-			// Log full error details including any Details fields.
-			var ksefErr *ksef.KSeFError
-			if errors.As(err, &ksefErr) {
-				for i, ex := range ksefErr.Exceptions {
-					t.Logf("exception[%d]: code=%d desc=%q details=%v",
-						i, ex.ExceptionCode, ex.ExceptionDescription, ex.Details)
-				}
-			}
-			t.Fatalf("submit invoice: %v", err)
-		}
-		t.Logf("invoice submitted: ref=%s", submitResult.ReferenceNumber)
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 5: Poll until processed ─────────────────────────────────────────
-
-	t.Run("PollStatus", func(t *testing.T) {
-		mgr := invoice.NewManager(hc)
-		var err error
-		invoiceStatus, err = mgr.PollUntilProcessed(ctx, sess, submitResult.ReferenceNumber, 3*time.Second)
-		if err != nil {
-			t.Fatalf("poll invoice status: %v", err)
-		}
-		t.Logf("invoice processing complete: status=%d (%s)",
-			invoiceStatus.Status.Code, invoiceStatus.Status.Description)
-		if len(invoiceStatus.Status.Details) > 0 {
-			t.Logf("  details: %v", invoiceStatus.Status.Details)
-		}
-		if len(invoiceStatus.Status.Extensions) > 0 {
-			t.Logf("  extensions: %v", invoiceStatus.Status.Extensions)
-		}
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 6: Verify KSeF number assignment ────────────────────────────────
-
-	t.Run("VerifyKSeFNumber", func(t *testing.T) {
-		if !invoiceStatus.Status.Code.IsAccepted() {
-			t.Fatalf("invoice not accepted: status=%d (%s)\n  details: %v\n  extensions: %v",
-				invoiceStatus.Status.Code,
-				invoiceStatus.Status.Description,
-				invoiceStatus.Status.Details,
-				invoiceStatus.Status.Extensions,
-			)
-		}
-		if invoiceStatus.KSeFNumber == "" {
-			t.Fatal("invoice accepted but KSeF number is empty")
-		}
-		t.Logf("KSeF number: %s", invoiceStatus.KSeFNumber)
-		t.Logf("invoice number: %s", invoiceStatus.InvoiceNumber)
-		if invoiceStatus.AcquisitionDate != nil {
-			t.Logf("acquisition date: %v", invoiceStatus.AcquisitionDate.Format(time.RFC3339))
-		}
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 7: Download invoice XML ─────────────────────────────────────────
-
-	t.Run("DownloadInvoice", func(t *testing.T) {
-		mgr := invoice.NewManager(hc)
-		xmlBytes, err := mgr.DownloadInvoice(ctx, sess, invoiceStatus.KSeFNumber)
-		if err != nil {
-			t.Fatalf("download invoice: %v", err)
-		}
-		if len(xmlBytes) == 0 {
-			t.Fatal("downloaded invoice XML is empty")
-		}
-		t.Logf("downloaded invoice XML: %d bytes", len(xmlBytes))
-	})
-
-	// ── Step 8: Terminate the session ────────────────────────────────────────
-
-	t.Run("TerminateSession", func(t *testing.T) {
-		status, err := sess.Terminate(ctx)
-		if err != nil {
-			t.Fatalf("terminate session: %v", err)
-		}
-		terminated = true
-		t.Logf("session terminated: status=%d (%s)", status.Status.Code, status.Status.Description)
-		if status.InvoiceCount != nil {
-			t.Logf("  invoices: total=%d successful=%d failed=%d",
-				derefInt32(status.InvoiceCount),
-				derefInt32(status.SuccessfulInvoiceCount),
-				derefInt32(status.FailedInvoiceCount),
-			)
-		}
-	})
-	if t.Failed() {
-		return
-	}
-
-	// ── Step 9: Download UPO ─────────────────────────────────────────────────
-
-	t.Run("DownloadUPO", func(t *testing.T) {
-		mgr := invoice.NewManager(hc)
-		// The session access token remains valid after termination. KSeF
-		// processes the session asynchronously; PollUntilProcessed already
-		// ensured the invoice reached StatusAccepted so the individual UPO
-		// should be available.
-		upoBytes, err := mgr.DownloadUPO(ctx, sess, submitResult.ReferenceNumber)
-		if err != nil {
-			t.Fatalf("download UPO: %v", err)
-		}
-		if len(upoBytes) == 0 {
-			t.Fatal("downloaded UPO is empty")
-		}
-		t.Logf("downloaded UPO: %d bytes", len(upoBytes))
-	})
-}
-
-// ── Helper functions ──────────────────────────────────────────────────────────
-
-// requireEnv returns the value of the named environment variable.
-// It calls t.Skip if the variable is not set, so the whole test is skipped
-// rather than failed when a required configuration is absent.
-func requireEnv(t *testing.T, key string) string {
-	t.Helper()
-	v := os.Getenv(key)
-	if v == "" {
-		t.Skipf("required environment variable %s is not set", key)
-	}
-	return v
-}
-
-// loadKSeFPublicKey loads and parses the KSeF test-environment RSA public key
-// used for token encryption (KsefTokenEncryption) from
-// testdata/ksef-test-public-key.pem.
-//
-// Tests in this package run with their working directory set to pkg/ksef/, so
-// the testdata directory is two levels up.
-func loadKSeFPublicKey(t *testing.T) *rsa.PublicKey {
-	t.Helper()
-	data, err := os.ReadFile("../../testdata/ksef-test-public-key.pem")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	t.Cleanup(cancel)
+	client, err := ksef.NewClient(ksef.Test, opts...)
 	if err != nil {
-		t.Fatalf("load KSeF token-encryption public key from testdata: %v", err)
+		t.Fatal(err)
 	}
-	key, err := ksefcrypto.LoadPublicKeyFromPEM(data)
+	nip := madeUpNIP()
+	certPEM, keyPEM, err := ksefcrypto.GenerateTestCertificateEC(nip)
 	if err != nil {
-		t.Fatalf("parse KSeF token-encryption public key: %v", err)
+		t.Fatal(err)
 	}
-	return key
+	login, err := auth.NewXAdESAuthenticator(client).Authenticate(ctx, nip, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, &company{nip, client, login.AccessToken, invoice.NewManager(client)}
 }
 
-// loadKSeFSymmetricEncryptionKey loads and parses the KSeF test-environment
-// RSA public key used for AES symmetric key encryption (SymmetricKeyEncryption)
-// from testdata/ksef-test-symmetric-key.pem.
-//
-// This is a separate key from the token-encryption key; see
-// GET /security/public-key-certificates for the distinction.
-func loadKSeFSymmetricEncryptionKey(t *testing.T) *rsa.PublicKey {
+// logInWithToken creates a KSeF token and returns the access token of a login
+// with it.
+func (c *company) logInWithToken(ctx context.Context, t *testing.T) string {
 	t.Helper()
-	data, err := os.ReadFile("../../testdata/ksef-test-symmetric-key.pem")
+	body, err := c.client.Do(ctx, ksef.Request{
+		Method:      http.MethodPost,
+		Path:        "/tokens",
+		AccessToken: c.accessToken,
+		Body:        []byte(`{"permissions": ["InvoiceRead", "InvoiceWrite"], "description": "Test tokena"}`),
+	})
 	if err != nil {
-		t.Fatalf("load KSeF symmetric-encryption public key from testdata: %v", err)
+		t.Fatal(err)
 	}
-	key, err := ksefcrypto.LoadPublicKeyFromPEM(data)
+	var token struct {
+		ReferenceNumber string `json:"referenceNumber"`
+		Token           string `json:"token"`
+		Status          string `json:"status"`
+	}
+	if err = json.Unmarshal(body, &token); err != nil {
+		t.Fatal(err)
+	}
+	for token.Status != "Active" {
+		time.Sleep(500 * time.Millisecond)
+		body, err = c.client.Do(ctx, ksef.Request{
+			Method: http.MethodGet, Path: "/tokens/" + token.ReferenceNumber, AccessToken: c.accessToken,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(body, &token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := c.client.PublicKey(ctx, ksef.KeyUsageToken)
 	if err != nil {
-		t.Fatalf("parse KSeF symmetric-encryption public key: %v", err)
+		t.Fatal(err)
 	}
-	return key
+	login, err := auth.NewTokenAuthenticator(c.client, key).Authenticate(ctx, c.nip, token.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return login.AccessToken
 }
 
-// buildEncryptionInfo generates fresh AES-256 and RSA-OAEP encryption
-// parameters suitable for passing to session.Manager.OpenOnline.
-func buildEncryptionInfo(t *testing.T) session.EncryptionInfo {
+func (c *company) openSession(ctx context.Context, t *testing.T) *session.OnlineSession {
 	t.Helper()
+	key, err := c.client.PublicKey(ctx, ksef.KeyUsageSymmetricKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	aesKey, err := ksefcrypto.GenerateAESKey()
 	if err != nil {
-		t.Fatalf("generate AES key: %v", err)
+		t.Fatal(err)
 	}
 	iv := make([]byte, 16)
-	if _, err := rand.Read(iv); err != nil {
-		t.Fatalf("generate IV: %v", err)
-	}
-	pubKey := loadKSeFSymmetricEncryptionKey(t)
-	encKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pubKey, aesKey, nil)
+	_, _ = rand.Read(iv) // never fails
+	encryptedKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, key, aesKey, nil)
 	if err != nil {
-		t.Fatalf("wrap AES key with RSA-OAEP: %v", err)
+		t.Fatal(err)
 	}
-
-	encKeyB64 := base64.StdEncoding.EncodeToString(encKey)
-	ivB64 := base64.StdEncoding.EncodeToString(iv)
-	t.Logf("debug encryption params:")
-	t.Logf("  public key: RSA %d-bit", pubKey.N.BitLen())
-	t.Logf("  aesKey length: %d bytes (want 32)", len(aesKey))
-	t.Logf("  iv length: %d bytes (want 16)", len(iv))
-	t.Logf("  encryptedKey length: %d bytes (want 256 for 2048-bit RSA)", len(encKey))
-	t.Logf("  encryptedKey base64 length: %d chars (want 344)", len(encKeyB64))
-
-	bodyDebug := map[string]any{
-		"formCode": map[string]string{
-			"systemCode":    "FA (3)",
-			"schemaVersion": "1-0E",
-			"value":         "FA",
-		},
-		"encryption": map[string]string{
-			"encryptedSymmetricKey": encKeyB64,
-			"initializationVector":  ivB64,
-		},
+	s, err := session.NewManager(c.client).OpenOnline(ctx, c.accessToken, session.FormCodeFA3, session.EncryptionInfo{
+		SymmetricKey: aesKey, InitializationVector: iv, EncryptedSymmetricKey: encryptedKey,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	bodyJSON, _ := json.Marshal(bodyDebug)
-	t.Logf("  POST /sessions/online body: %s", bodyJSON)
-
-	return session.EncryptionInfo{
-		SymmetricKey:          aesKey,
-		InitializationVector:  iv,
-		EncryptedSymmetricKey: encKey,
-	}
+	t.Logf("NIP %s, session %s", c.nip, s.ReferenceNumber)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, err := s.Terminate(closeCtx); err != nil {
+			t.Errorf("close session: %v", err)
+		}
+	})
+	return s
 }
 
-// buildSampleInvoice constructs a minimal FA(3) VAT invoice for the given
-// seller NIP and returns the serialised XML. The buyer uses a fixed test NIP;
-// adjust as needed for the target test environment.
-func buildSampleInvoice(sellerNIP string) ([]byte, error) {
-	sellerAddr := fa3.Adres{
-		KodKraju: "PL",
-		AdresL1:  "ul. Testowa 1",
-		AdresL2:  strptr("00-001 Warszawa"),
-	}
-	buyerAddr := fa3.Adres{
-		KodKraju: "PL",
-		AdresL1:  "ul. Przykładowa 10",
-		AdresL2:  strptr("30-001 Kraków"),
-	}
-
-	now := time.Now()
-	// Invoice number must be unique per seller per day in the test environment.
-	invoiceNum := fmt.Sprintf("TEST/%04d/%02d/%02d/%d",
-		now.Year(), int(now.Month()), now.Day(), now.UnixNano()%100000)
-
-	return fa3.NewInvoiceBuilder().
-		SetSeller("Firma Testowa Sp. z o.o.", sellerNIP, sellerAddr).
-		SetBuyer(fa3.Buyer{Name: "Kontrahent Testowy Sp. z o.o.", NIP: "9999999999", Address: buyerAddr}).
-		SetInvoiceNumber(invoiceNum).
-		SetDates(now, now).
-		SetPayment(
-			fa3.PlatnoscPrzelew,
-			now.Add(14*24*time.Hour),
-			"PL61109010140000071219812874",
-		).
+func (c *company) invoice(t *testing.T, number string) []byte {
+	t.Helper()
+	address := fa3.Adres{KodKraju: "PL", AdresL1: "ul. Testowa 1, 00-001 Warszawa"}
+	doc, err := fa3.NewInvoiceBuilder().
+		SetSeller("Firma Testowa Sp. z o.o.", c.nip, address).
+		SetBuyer(fa3.Buyer{Name: "Kontrahent Testowy Sp. z o.o.", NIP: "9990000020", Address: address}).
+		SetInvoiceNumber(number).
+		SetDates(time.Now(), time.Now()).
 		AddItem(fa3.LineItem{
-			Description:  "Usługa doradcza",
-			Unit:         "usł",
-			Quantity:     "1",
-			UnitNetPrice: "1000.00",
-			NetValue:     "1000.00",
-			VATRate:      fa3.Stawka23,
+			Description: "Usługa doradcza", Unit: "usł.",
+			Quantity: "1", UnitNetPrice: "1000.00", NetValue: "1000.00", VATRate: fa3.Stawka23,
 		}).
 		BuildXML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
 }
 
-func strptr(s string) *string { return &s }
-
-// derefInt32 safely dereferences an *int32, returning 0 for nil.
-func derefInt32(p *int32) int32 {
-	if p == nil {
-		return 0
+func (c *company) waitUntilAccepted(
+	ctx context.Context, t *testing.T, s *session.OnlineSession, reference string,
+) *invoice.InvoiceStatus {
+	t.Helper()
+	status, err := c.invoices.PollUntilProcessed(ctx, s, reference, 500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return *p
+	if !status.Status.Code.IsAccepted() || status.KSeFNumber == "" {
+		t.Fatalf("status %+v", status.Status)
+	}
+	return status
+}
+
+// madeUpNIP returns a random NIP that begins with 999, which makes it unlikely
+// that it belongs to somebody.
+func madeUpNIP() string {
+	for {
+		nip := fmt.Sprintf("999%06d", mathrand.IntN(1_000_000)) //nolint:gosec // not a secret
+		sum := 0
+		for i, weight := range []int{6, 5, 7, 2, 3, 4, 5, 6, 7} {
+			sum += int(nip[i]-'0') * weight
+		}
+		if digit := sum % 11; digit < 10 {
+			return fmt.Sprint(nip, digit)
+		}
+	}
 }

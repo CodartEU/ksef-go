@@ -12,7 +12,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ["1.24", "1.25"]
+        # The version in go.mod, which is the oldest that the README promises, and
+        # the latest of the supported ones.
+        go-version: ["1.25.3", "1.26", "1.27"]
+    env:
+      GOTOOLCHAIN: local # test with this version and do not download another one
 
     steps:
       - uses: actions/checkout@v4
@@ -34,8 +38,10 @@ jobs:
       - name: Build
         run: go build ./...
 
+      # Also compiles the quick start of the README and the examples as a separate
+      # module, see examples/module_test.go.
       - name: Run tests
-        run: go test -race -count=1 -timeout=60s ./...
+        run: go test -race -count=1 -timeout=5m ./...
 
       - name: Run vet
         run: go vet ./...

@@ -226,8 +226,8 @@ func TestQueryInvoices_Pagination(t *testing.T) {
 	if !result.HasMore {
 		t.Error("HasMore should be true")
 	}
-	if result.NextPageOffset != int32(pageSize) {
-		t.Errorf("NextPageOffset = %d, want %d", result.NextPageOffset, pageSize)
+	if result.NextPageOffset != 1 {
+		t.Errorf("NextPageOffset = %d, want 1, the index of the next page", result.NextPageOffset)
 	}
 }
 
@@ -465,7 +465,7 @@ func TestQueryInvoices_ContextCancelled(t *testing.T) {
 }
 
 func TestQueryInvoices_NextPageOffsetWithInitialOffset(t *testing.T) {
-	// When starting from pageOffset=30 and receiving 5 results, NextPageOffset should be 35.
+	// KSeF counts pages, not invoices.
 	invoices := make([]invoiceMetadataJSON, 5)
 	for i := range invoices {
 		invoices[i] = sampleInvoice()
@@ -489,8 +489,8 @@ func TestQueryInvoices_NextPageOffsetWithInitialOffset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if result.NextPageOffset != 35 {
-		t.Errorf("NextPageOffset = %d, want 35", result.NextPageOffset)
+	if result.NextPageOffset != 31 {
+		t.Errorf("NextPageOffset = %d, want 31", result.NextPageOffset)
 	}
 }
 
