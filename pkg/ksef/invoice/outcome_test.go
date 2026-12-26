@@ -89,8 +89,9 @@ func TestSubmitInvoice_SendsOnce(t *testing.T) {
 		"202 without body":      accepted(""),
 		"202 without reference": accepted("{}"),
 		"202 with HTML":         accepted("<html></html>"),
-		"307": func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, r.URL.Path, http.StatusTemporaryRedirect)
+		"307": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "invoices") // relative: the same URL again
+			w.WriteHeader(http.StatusTemporaryRedirect)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

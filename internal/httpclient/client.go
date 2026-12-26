@@ -130,7 +130,7 @@ func (c *Client) send(request *http.Request, r Request, attempt int) (*Response,
 		hc = c.get
 	}
 	start := time.Now()
-	resp, err := hc.Do(request) //nolint:gosec // baseURL has the host, the caller only the path
+	resp, err := hc.Do(request)
 	if err != nil {
 		c.log(ctx, r, 0, time.Since(start), attempt)
 		return nil, &Error{MaybeReceived: hasConn.Load() || !wantsConn.Load(), Err: err}
